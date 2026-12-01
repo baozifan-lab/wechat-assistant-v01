@@ -131,6 +131,47 @@ class GatewayStartupTests(unittest.TestCase):
         self.assertEqual(json.loads((self.data / 'wechat-login.json').read_text('utf-8'))['state'],
                          'needs_attention')
 
+    def test_profile_permission_failure_is_visible_and_preserves_binding(self):
+        bridge = self.bridge()
+        bridge.data_directory = self.data
+        with patch.object(login, 'startup_lock', side_effect=PermissionError('fixture')):
+            login.start_gateway()
+        self.assertTrue(bridge.route())
+        with patch.object(bridge, 'gateway_listening', return_value=False):
+            status = bridge.status()
+        self.assertEqual(status['connection_state'], 'needs_attention')
+        self.assertIn('Windows', status['connection_detail'])
+
+    def test_saved_gateway_relocates_bridge_without_rebinding(self):
+        bridge = self.bridge()
+        primary = self.root / 'primary'
+        plugin = primary / 'npm/projects/official/node_modules/@tencent-weixin/openclaw-weixin'
+        plugin.mkdir(parents=True)
+        config_file = self.profile / 'openclaw.json'
+        config_file.write_text(json.dumps({'plugins': {'load': {'paths': [
+            r'C:\old\integrations\zhishi-wechat',
+            r'C:\old\node_modules\@tencent-weixin\openclaw-weixin',
+            'other-plugin',
+        ]}}, 'gateway': {'auth': {'mode': 'token'}}}), encoding='utf-8')
+        route = bridge.route()
+        process = Mock(pid=12345)
+        process.poll.return_value = None
+        with patch.object(login, 'ROOT', self.root), patch.object(login, 'QR_PROFILE', primary), \
+             patch.object(login, 'gateway_readiness', side_effect=[{}, {'ready': True}]), \
+             patch.object(login, 'saved_gateway_alive', return_value=False), \
+             patch.object(login.socket, 'socket') as socket, \
+             patch.object(login.subprocess, 'Popen', return_value=process):
+            socket.return_value.__enter__.return_value.connect_ex.return_value = 1
+            login.start_gateway()
+        config = json.loads(config_file.read_text('utf-8'))
+        self.assertEqual(config['plugins']['load']['paths'], [str(plugin), 'other-plugin',
+                         str(self.root / 'integrations' / 'zhishi-wechat')])
+        bridge_config = config['plugins']['entries']['zhishi-wechat-bridge']['config']
+        self.assertEqual(bridge_config['secretPath'], str(bridge.secret_path))
+        self.assertEqual(bridge_config['routePath'], str(bridge.route_path))
+        self.assertEqual(config['gateway']['auth'], {'mode': 'token'})
+        self.assertEqual(bridge.route(), route)
+
     def test_status_distinguishes_listener_startup_and_ready(self):
         bridge = self.bridge()
         with patch.object(bridge, 'gateway_listening', return_value=True), \

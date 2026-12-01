@@ -43,7 +43,11 @@ python app.py
 
 默认页面地址为 `http://127.0.0.1:8765/`。多人后端使用 `python -m zhishi --mode team` 显式启动。
 
-微信、模型服务、Excel 技能及数据库相关功能需要自行准备对应运行库、账号与本地配置。示例环境变量见 `.env.example`；程序不会自动加载 `.env`。`wechat.ps1` 依赖另行安装的本地 Node/OpenClaw 运行环境。
+在 Windows 上连接微信时，可用日常登录的账号运行 `.\start-background.ps1`。脚本会准备所需的 Node、OpenClaw 和微信插件，并配置登录后后台启动。换电脑可按 [迁移说明](docs/迁移说明.md) 选择只带项目，或同时迁移记录及微信授权。
+
+模型服务、Excel 技能及数据库相关功能需准备对应运行库、账号与本地配置。示例环境变量见 `.env.example`；程序不会自动加载 `.env`。
+
+更新内容见 [版本记录](CHANGELOG.md)。
 
 ## 数据和记录
 

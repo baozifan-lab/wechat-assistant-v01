@@ -196,6 +196,8 @@ class WechatBridge:
                    'needs_attention': '微信通道尚未就绪，请检查网络和微信运行日志。',
                    'offline': '微信通道离线，后台会自动尝试恢复。',
                    'disabled': '微信通道未启用。', 'unbound': '尚未绑定微信。'}
+        if state == 'needs_attention' and login.get('reason') == 'profile_permission':
+            details[state] = '当前 Windows 账号无法写入微信配置。请用保存该授权的 Windows 账号启动知事。'
         return {"enabled": enabled, "bound": bound,
                 "plugin_installed": (self.profile / "openclaw.json").exists(),
                 "gateway_listening": listening, 'gateway_ready': ready,

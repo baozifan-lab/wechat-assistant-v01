@@ -192,32 +192,52 @@ def prepare_binding():
     bridge.route_path.write_text(json.dumps({'account_id': account, 'peer_id': peer}, ensure_ascii=False), encoding='utf-8')
     bridge.route_path.chmod(0o600)
     enable_after_login()
+    configure_gateway()
+    write_status('bound', detail='本人账号已授权，等待微信收发测试。')
+
+
+def configure_gateway():
     config_file = PROFILE / 'openclaw.json'
-    config = json.loads(config_file.read_text('utf-8'))
+    original = config_file.read_text('utf-8')
+    config = json.loads(original)
     plugins = config.setdefault('plugins', {})
     plugins['allow'] = list(dict.fromkeys(plugins.get('allow', []) + ['openclaw-weixin', 'zhishi-wechat-bridge']))
-    paths = plugins.setdefault('load', {}).setdefault('paths', [])
+    load = plugins.setdefault('load', {})
+    paths = load.get('paths', [])
     source = str(ROOT / 'integrations' / 'zhishi-wechat')
-    if source not in paths:
-        paths.append(source)
+    paths = [path for path in paths if not path.replace('\\', '/').lower().endswith('/integrations/zhishi-wechat')]
+    plugin_locations = list((QR_PROFILE / 'npm' / 'projects').glob('*/node_modules/@tencent-weixin/openclaw-weixin'))
+    if len(plugin_locations) == 1:
+        paths = [str(plugin_locations[0]) if path.replace('\\', '/').lower().endswith('/@tencent-weixin/openclaw-weixin')
+                 else path for path in paths]
+    load['paths'] = list(dict.fromkeys([*paths, source]))
     entries = plugins.setdefault('entries', {})
     entries.setdefault('openclaw-weixin', {})['enabled'] = True
     entries['zhishi-wechat-bridge'] = {'enabled': True, 'config': {
-        'serviceUrl': SERVICE_URL, 'secretPath': str(BRIDGE_SECRET or bridge.secret_path), 'routePath': str(bridge.route_path)}}
+        'serviceUrl': SERVICE_URL, 'secretPath': str(BRIDGE_SECRET or PROFILE / 'zhishi-bridge.secret'),
+        'routePath': str(PROFILE / 'zhishi-binding.json')}}
     config.setdefault('session', {})['dmScope'] = 'per-account-channel-peer'
     config.setdefault('gateway', {}).update({'mode': 'local', 'bind': 'loopback', 'port': PORT})
     config.setdefault('tools', {})['profile'] = 'minimal'
-    config_file.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
-    write_status('bound', detail='本人账号已授权，等待微信收发测试。')
+    if config != json.loads(original):
+        temporary = config_file.with_name(f'openclaw.zhishi-{secrets.token_hex(8)}.tmp')
+        try:
+            temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
+            temporary.replace(config_file)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def start_gateway(timeout=300):
     # Cover the entire cold start, including the period before a port is bound.
     # QR login and saved-account recovery share this lock across all processes.
-    with startup_lock(PROFILE) as acquired:
-        if not acquired:
-            return
-        _start_gateway(timeout)
+    try:
+        with startup_lock(PROFILE) as acquired:
+            if acquired:
+                _start_gateway(timeout)
+    except PermissionError:
+        write_status('needs_attention', reason='profile_permission',
+                     detail='当前 Windows 账号无法写入微信配置。请用保存该授权的 Windows 账号启动知事。')
 
 
 def _start_gateway(timeout):
@@ -233,6 +253,8 @@ def _start_gateway(timeout):
         # A supervisor can exit while its child is still booting. Reuse that
         # child even when it has not opened a listener yet.
         if not listening and not saved_gateway_alive(DATA):
+            if (PROFILE / 'openclaw.json').is_file() and (PROFILE / 'zhishi-binding.json').is_file():
+                configure_gateway()
             with (DATA / 'wechat-gateway.log').open('ab') as log:
                 gateway = subprocess.Popen([str(NODE), str(CLI), 'gateway', 'run', '--port', str(PORT), '--bind', 'loopback'],
                     env=environment(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
@@ -248,7 +270,9 @@ def _start_gateway(timeout):
                 return
             time.sleep(1)
         write_status('needs_attention', detail='微信通道在5分钟内未就绪，授权仍保留；请检查网络和微信运行日志。')
-    except (OSError, subprocess.SubprocessError):
+    except PermissionError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError):
         write_status('needs_attention', detail='无法启动微信通道，授权仍保留；请检查微信运行环境和日志。')
 
 
