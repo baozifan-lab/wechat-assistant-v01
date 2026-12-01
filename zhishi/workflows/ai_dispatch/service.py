@@ -5,6 +5,7 @@ import secrets
 import threading
 from pathlib import Path
 
+from zhishi.tasks.pause import require_running, running
 from zhishi.core.clock import now, stamp, deadline
 from zhishi.models.workflow import WorkflowModel
 from zhishi.models.intents import IntentRouter
@@ -221,6 +222,7 @@ class AIDispatch:
                     row = db.execute('SELECT * FROM ai_dispatch_runs WHERE code=?', (code,)).fetchone()
                     if not row:
                         raise ValueError('找不到任务。')
+                    require_running(db, 'ai:' + code)
                     if row['state'] == 'cancelled':
                         return '任务已关闭，后续流程不会继续。'
                     if row['state'] in ('complete',) or row['state'] != expected_state or row['revision'] != expected_revision:
@@ -257,6 +259,7 @@ class AIDispatch:
         with self.lock, self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             run = self.row(code)
+            require_running(db, 'ai:' + code)
             # Repeating this operation must never requeue an in-flight/unknown send.
             if run['task']['roles'] == roles:
                 return '本流程已经使用绑定微信，不会重复发送负责人确认消息。'
@@ -291,6 +294,7 @@ class AIDispatch:
                 if previous['code'] != code or previous['role'] != role:
                     raise ValueError('回复编号已被其他流程使用。')
                 return '这条回复已接收，不会重复推进。'
+            require_running(db, 'ai:' + code)
             run = self.row(code)
             if run['state'] not in WAITING or expected_role(run['state']) != role:
                 raise ValueError('当前阶段不在等待该角色回复。')
@@ -461,6 +465,7 @@ class AIDispatch:
         """Retry only the latest failed, authenticated reply in its original stage."""
         with self.lock, self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            require_running(db, 'ai:' + code)
             run = self.row(code)
             item = db.execute('SELECT * FROM ai_dispatch_inbox WHERE code=? AND request_id=?', (code,request_id)).fetchone()
             if not item:
@@ -560,7 +565,7 @@ class AIDispatch:
             return
         try:
             with self.store.connect() as db:
-                item = db.execute("SELECT * FROM ai_dispatch_inbox WHERE state='pending' ORDER BY rowid LIMIT 1").fetchone()
+                item = db.execute(f"SELECT * FROM ai_dispatch_inbox WHERE state='pending' AND {running('ai', 'code')} ORDER BY rowid LIMIT 1").fetchone()
                 if item:
                     db.execute("UPDATE ai_dispatch_inbox SET state='processing' WHERE request_id=?", (item['request_id'],))
             if item:
@@ -576,7 +581,7 @@ class AIDispatch:
                             self._notice(db, run, item['role'], 'error-' + item['request_id'], reason[:300])
                 return
             with self.lock, self.store.connect() as db:
-                row = db.execute("SELECT * FROM ai_dispatch_runs WHERE state IN ('employee1_work','employee2_work','final_check') ORDER BY created LIMIT 1").fetchone()
+                row = db.execute(f"SELECT * FROM ai_dispatch_runs WHERE state IN ('employee1_work','employee2_work','final_check') AND {running('ai', 'code')} ORDER BY created LIMIT 1").fetchone()
             if not row:
                 return
             run = unpack(row)
@@ -607,7 +612,7 @@ class AIDispatch:
             return
         try:
             with self.store.connect() as db:
-                item = db.execute("SELECT * FROM ai_dispatch_notices WHERE state='pending' ORDER BY id LIMIT 1").fetchone()
+                item = db.execute(f"SELECT * FROM ai_dispatch_notices WHERE state='pending' AND {running('ai', 'code')} ORDER BY id LIMIT 1").fetchone()
                 if not item:
                     return
                 db.execute("UPDATE ai_dispatch_notices SET state='sending' WHERE id=?", (item['id'],))

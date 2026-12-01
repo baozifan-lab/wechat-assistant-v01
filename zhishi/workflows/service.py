@@ -6,6 +6,7 @@ import secrets
 import threading
 from datetime import datetime
 from pathlib import Path
+from zhishi.tasks.pause import require_running, running
 from zhishi.core.clock import CN, timestamp
 from zhishi.channels.local_inbox import LocalInbox
 from .artifacts import WorkflowArtifacts
@@ -55,6 +56,8 @@ class Workflows:
         with self.lock,self.pilot.connect() as db:
             latest=db.execute('SELECT * FROM workflow_runs WHERE task_key=? AND work_date=? ORDER BY version DESC LIMIT 1',
                               (plan['task_id'],plan['work_date_resolved'])).fetchone()
+            if latest:
+                require_running(db, 'work:' + latest['uid'])
             if force_code:
                 if not latest or latest['code']!=force_code: raise ValueError('找不到今天的这项工作。')
                 if latest['state'] in ('queued','running','approved','sending'): raise ValueError('这项工作仍在执行或投递，请等待当前步骤结束。')
@@ -76,7 +79,9 @@ class Workflows:
 
     def approve(self,code,version):
         with self.lock,self.pilot.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             run=self.row(code,version)
+            require_running(db, 'work:' + run['uid'])
             latest=db.execute('SELECT max(version) FROM workflow_runs WHERE code=?',(code,)).fetchone()[0]
             if int(version)!=latest or run['state']=='superseded': raise ValueError('这是旧版本，请验收最新版本。')
             if run['state'] in ('approved','sending','delivered'): return '这份结果已经确认过，不会重复投递。'
@@ -102,7 +107,9 @@ class Workflows:
         match=re.fullmatch(r'要求修改\s+(JOB-\d{8}-\d{3})\s+V(\d+)',text,re.I)
         if match:
             run=self.row(match[1].upper(),int(match[2]))
-            with self.pilot.connect() as db:
+            with self.lock, self.pilot.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                require_running(db, 'work:' + run['uid'])
                 if run['state']!='awaiting_review':return '当前版本已经不在等待验收。'
                 db.execute("UPDATE workflow_runs SET state='rejected' WHERE uid=?",(run['uid'],))
             return '已停止本版投递。修改项目文档或输入文件后，发送“重新制作 '+run['code']+'”。'
@@ -138,7 +145,7 @@ class Workflows:
 
     def _tick_once(self):
         with self.lock,self.pilot.connect() as db:
-            row=db.execute("SELECT * FROM workflow_runs WHERE state='queued' ORDER BY created_at LIMIT 1").fetchone()
+            row=db.execute(f"SELECT * FROM workflow_runs WHERE state='queued' AND {running('work', 'uid')} ORDER BY created_at LIMIT 1").fetchone()
             if row:db.execute("UPDATE workflow_runs SET state='running' WHERE uid=? AND state='queued'",(row['uid'],))
         if row:
             try:self.execute(dict(row))
@@ -147,7 +154,7 @@ class Workflows:
                     db.execute("UPDATE workflow_runs SET state='failed',error=? WHERE uid=?",(str(error)[:500],row['uid']))
                     db.execute("INSERT OR IGNORE INTO workflow_notices(run_uid,kind) VALUES (?,'failure')",(row['uid'],))
                     self.pilot.message(db,'assistant',f"{row['code']} V{row['version']} 执行失败，请查看今日工作页面。")
-        with self.pilot.connect() as db:approved=db.execute("SELECT * FROM workflow_runs WHERE state IN ('approved','sending') ORDER BY created_at LIMIT 1").fetchone()
+        with self.pilot.connect() as db:approved=db.execute(f"SELECT * FROM workflow_runs WHERE state IN ('approved','sending') AND {running('work', 'uid')} ORDER BY created_at LIMIT 1").fetchone()
         if approved:
             try:self.deliver(dict(approved))
             except Exception as error:
@@ -155,7 +162,7 @@ class Workflows:
                     db.execute("UPDATE workflow_runs SET state='blocked',error=? WHERE uid=?",(str(error)[:500],approved['uid']))
                     db.execute("INSERT OR IGNORE INTO workflow_notices(run_uid,kind) VALUES (?,'failure')",(approved['uid'],))
         with self.pilot.connect() as db:
-            notice=db.execute("SELECT n.*,r.code,r.version FROM workflow_notices n JOIN workflow_runs r ON r.uid=n.run_uid WHERE n.state='pending' AND (n.kind IN ('delivery','failure') OR r.state='awaiting_review') ORDER BY n.id LIMIT 1").fetchone()
+            notice=db.execute(f"SELECT n.*,r.code,r.version FROM workflow_notices n JOIN workflow_runs r ON r.uid=n.run_uid WHERE n.state='pending' AND {running('work', 'r.uid')} AND (n.kind IN ('delivery','failure') OR r.state='awaiting_review') ORDER BY n.id LIMIT 1").fetchone()
             if notice:db.execute("UPDATE workflow_notices SET state='sending' WHERE id=? AND state='pending'",(notice['id'],))
         if notice:
             try:state,detail=self.notice(dict(notice))

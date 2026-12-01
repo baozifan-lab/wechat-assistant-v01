@@ -8,10 +8,9 @@ const make = (tag, className, text) => {
   if (text !== undefined) node.textContent = text;
   return node;
 };
-const pageNames = {dashboard: '工作台', tasks: '任务清单', chat: '对话助理', accounts: '账户管理', settings: '系统设置'};
-const statusNames = {open: '进行中', blocked: '需处理', done: '已完成', cancelled: '已取消'};
+const pageNames = {dashboard: '工作台', tasks: '任务清单', chat: '对话记录', accounts: '账户管理', settings: '系统设置'};
+const statusNames = {open: '进行中', blocked: '需处理', done: '已完成', cancelled: '已取消', paused: '已中止'};
 const dayKey = value => new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date(value));
-const shortTime = value => value ? new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false}).format(new Date(value)) : '未设置';
 const greetingHour = new Intl.DateTimeFormat('en-GB', {timeZone: 'Asia/Shanghai', hour: '2-digit', hourCycle: 'h23'});
 function renderGreeting(value = new Date()) {
   const hour = Number(greetingHour.format(new Date(value)));
@@ -19,7 +18,7 @@ function renderGreeting(value = new Date()) {
     : hour >= 11 && hour < 14 ? '中午好'
     : hour >= 14 && hour < 18 ? '下午好' : '晚上好';
 }
-let latest, view = 'all', signature = '', notify = () => {}, activeResult = -1, currentPage;
+let latest, signature = '', activeResult = -1, currentLocation;
 
 function stored(key) { try { return localStorage.getItem(key); } catch { return null; } }
 function store(key, value) { try { localStorage.setItem(key, value); } catch { /* Preferences are optional. */ } }
@@ -57,28 +56,30 @@ function setSidebar(open) {
   $('sidebarToggle').setAttribute('aria-label', open ? '收起侧栏' : '展开侧栏');
 }
 function updateRoute() {
-  const page = routeFor(location.pathname, location.hash).page;
-  if (currentPage !== undefined && currentPage !== page) window.scrollTo(0, 0);
-  currentPage = page;
+  const {page, section, task} = routeFor(location.pathname, location.hash);
+  const nextLocation = section || page;
   document.title = `${pageNames[page]} · 知事`;
-  if ($('currentPageName')) $('currentPageName').textContent = pageNames[page];
-  for (const link of document.querySelectorAll('[data-top-page]')) {
-    if (link.dataset.topPage === page) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
-  }
+  $('currentPageName').textContent = pageNames[page];
   if (matchMedia('(max-width: 720px)').matches) setSidebar(false);
-}
-function visibleTasks() {
-  return (latest?.tasks || []).filter(t => view === 'all' || (view === 'reminder' ? t.kind === 'reminder' : t.kind !== 'reminder'));
+  if (currentLocation !== nextLocation) {
+    if (section === 'tasks') {
+      if (!latest) return;
+      const tasks = $('dashboardTasks');
+      tasks.scrollIntoView({block: 'start'});
+      if (!task) tasks.focus({preventScroll: true});
+    } else if (currentLocation !== undefined) {
+      window.scrollTo(0, 0);
+    }
+  }
+  currentLocation = nextLocation;
 }
 function renderOverview() {
-  const tasks = visibleTasks(), now = new Date(latest.now);
+  const {tasks} = latest, now = new Date(latest.now);
   const counts = Object.fromEntries(Object.keys(statusNames).map(status => [status, tasks.filter(t => t.status === status).length]));
   $('stat-pending').textContent = counts.open;
   $('stat-completed').textContent = counts.done;
   $('stat-scheduled').textContent = counts.blocked;
   $('stat-scheduled').closest('.metric').classList.toggle('needs-attention', counts.blocked > 0);
-  const date = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', weekday: 'long'}).format(now);
-  $('greetingText').textContent = `${date} · ${counts.open} 件进行中，${counts.blocked} 件需要处理`;
   const days = Array.from({length: 7}, (_, i) => {
     const date = new Date(now.getTime() - (6 - i) * 86400000);
     const key = dayKey(date);
@@ -104,6 +105,7 @@ function renderOverview() {
   const distribution = $('statusDistribution'); distribution.replaceChildren();
   for (const [status, label] of Object.entries(statusNames)) {
     const count = tasks.filter(t => t.status === status).length;
+    if (status === 'paused' && !count) continue;
     const row = make('div', 'distribution-row');
     const labelRow = make('div', 'distribution-label');
     const name = make('span', ''); name.append(make('i', `state-dot state-${status}`), document.createTextNode(label));
@@ -112,49 +114,15 @@ function renderOverview() {
     fill.style.width = `${tasks.length ? count / tasks.length * 100 : 0}%`;
     meter.append(fill); row.append(labelRow, meter); distribution.append(row);
   }
-  renderRecent(tasks);
-}
-function renderRecent(tasks) {
-  const area = $('recentTasks'); area.replaceChildren();
-  $('recentTaskSummary').textContent = `共 ${tasks.length} 项${view === 'reminder' ? '待办提醒' : view === 'collaboration' ? '协作任务' : '任务'}，优先展示进行中的工作`;
-  if (!tasks.length) {
-    const empty = make('div', 'dashboard-empty');
-    empty.append(make('strong', '', '从一件小事开始'), make('p', '', '创建待办，或到任务清单安排一次协作。'));
-    const add = make('button', 'btn-secondary', '新建第一项任务'); add.type = 'button';
-    add.addEventListener('click', () => $('quickAddTask').click()); empty.append(add); area.append(empty); return;
-  }
-  const wrap = make('div', 'recent-table-wrap'), table = make('table', 'recent-table');
-  const caption = make('caption', 'sr-only', '最近任务：任务编号、名称、状态、负责人、截止时间和详情'); table.append(caption);
-  const head = make('thead', ''), headRow = make('tr', '');
-  for (const title of ['任务编号', '任务名称', '状态', '负责人', '截止时间', '']) {
-    const cell = make('th', '', title); cell.scope = 'col';
-    if (!title) cell.append(make('span', 'sr-only', '操作')); headRow.append(cell);
-  }
-  head.append(headRow); table.append(head);
-  const body = make('tbody', '');
-  const rank = {blocked: 0, open: 1, done: 2, cancelled: 3};
-  for (const task of [...tasks].sort((a, b) => (rank[a.status] ?? 4) - (rank[b.status] ?? 4) || new Date(b.created_at) - new Date(a.created_at)).slice(0, 5)) {
-    const row = make('tr', '');
-    row.append(make('td', 'recent-code', task.code || task.id));
-    const title = make('td', 'recent-name');
-    const link = make('a', '', task.display_name || task.title); link.href = hashFor('tasks', {task: task.id});
-    title.append(make('span', 'kind-tag', task.kind_label), link); row.append(title);
-    const status = make('td', ''); status.append(make('span', 'table-status status-' + task.status, task.state_label || statusNames[task.status])); row.append(status);
-    row.append(make('td', 'recent-owner', task.owner || '—'), make('td', 'recent-due', task.due ? shortTime(task.due) : '—'));
-    const action = make('td', 'recent-action'), details = make('a', 'row-detail', '查看');
-    details.href = hashFor('tasks', {task: task.id}); details.setAttribute('aria-label', `查看详情：${task.display_name || task.title}`);
-    action.append(details); row.append(action); body.append(row);
-  }
-  table.append(body); wrap.append(table); area.append(wrap);
 }
 function renderSearch() {
   const query = $('commandInput').value.trim().toLowerCase(), results = $('commandResults');
   results.replaceChildren(); activeResult = -1;
-  const pages = Object.entries(pageNames).filter(([, name]) => !query || name.includes(query));
-  if (pages.length) results.append(make('p', 'command-group', '前往页面'));
+  const pages = Object.entries(pageNames).filter(([page, name]) => page !== 'chat' && (!query || name.includes(query)));
+  if (pages.length) results.append(make('p', 'command-group', '前往'));
   for (const [page, name] of pages) {
     const link = make('a', 'command-result', name); link.href = hashFor(page);
-    link.append(make('span', 'command-result-meta', '页面')); results.append(link);
+    link.append(make('span', 'command-result-meta', page === 'tasks' ? '工作台' : '页面')); results.append(link);
   }
   const tasks = (latest?.tasks || []).filter(t => [t.title, t.display_name, t.code, t.id].filter(Boolean).join(' ').toLowerCase().includes(query));
   if (tasks.length) results.append(make('p', 'command-group', '任务'));
@@ -167,24 +135,17 @@ function renderSearch() {
   results.querySelectorAll('a').forEach(link => link.addEventListener('click', () => $('commandDialog').close()));
 }
 function openSearch() { renderSearch(); $('commandDialog').showModal(); $('commandInput').focus(); }
-function exportTasks() {
-  if (!latest) { notify('正在读取任务，请稍后再导出。'); return; }
-  const quote = value => '"' + String(value ?? '').replace(/^[\s]*[=+@-]/, "'$&").replaceAll('"', '""') + '"';
-  const rows = [['编号', '任务名称', '类型', '状态', '负责人', '创建时间（北京时间）', '截止时间（北京时间）'], ...visibleTasks().map(t => [t.code || t.id, t.display_name || t.title, t.kind_label, t.state_label, t.owner, shortTime(t.created_at), t.due ? shortTime(t.due) : ''])];
-  const url = URL.createObjectURL(new Blob(['\ufeff' + rows.map(row => row.map(quote).join(',')).join('\r\n')], {type: 'text/csv;charset=utf-8'}));
-  const link = make('a', ''); link.href = url; link.download = `知事任务-${dayKey(latest.now)}.csv`; link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000); notify(`已导出 ${rows.length - 1} 项任务。`);
-}
 export function renderAdmin(state) {
   renderGreeting(state.now);
+  const firstRender = !latest;
   latest = state;
-  const next = JSON.stringify([state.tasks, dayKey(state.now), view]);
+  const next = JSON.stringify([state.tasks, dayKey(state.now)]);
   if (signature === next) return;
   signature = next; renderOverview();
+  if (firstRender) updateRoute();
   if ($('commandDialog').open) renderSearch();
 }
-export function initAdmin({toast}) {
-  notify = toast;
+export function initAdmin() {
   renderGreeting();
   setInterval(renderGreeting, 60000);
   $('themeToggle').addEventListener('click', () => {
@@ -207,16 +168,6 @@ export function initAdmin({toast}) {
       links[activeResult].scrollIntoView({block: 'nearest'});
     } else if (event.key === 'Enter' && links.length) { event.preventDefault(); links[Math.max(0, activeResult)].click(); }
   });
-  $('helpButton').addEventListener('click', () => $('helpDialog').showModal());
-  $('closeHelp').addEventListener('click', () => $('helpDialog').close());
-  $('exportTasks').addEventListener('click', exportTasks);
-  for (const tab of document.querySelectorAll('[data-overview]')) tab.addEventListener('click', () => {
-    view = tab.dataset.overview;
-    for (const other of document.querySelectorAll('[data-overview]')) {
-      other.classList.toggle('active', tab === other); other.setAttribute('aria-pressed', String(tab === other));
-    }
-    if (latest) { signature = ''; renderAdmin(latest); }
-  });
   document.addEventListener('keydown', event => {
     if (event.key === 'Tab' && document.body.classList.contains('mobile-nav-open')) {
       const links = [...$('appSidebar').querySelectorAll('a[href], button:not([disabled])')].filter(node => node.getClientRects().length);
@@ -224,15 +175,12 @@ export function initAdmin({toast}) {
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     }
-    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName) || event.target.isContentEditable;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault();
       if ($('commandDialog').open) $('commandDialog').close();
       else if (!document.querySelector('dialog[open]')) openSearch();
     }
-    if (event.key === '?' && !typing && !document.querySelector('dialog[open]')) $('helpDialog').showModal();
     if (event.key === 'Escape' && document.body.classList.contains('mobile-nav-open')) { setSidebar(false); $('sidebarToggle').focus(); }
   });
   document.addEventListener('zhishi:page', updateRoute);
-  updateRoute();
 }

@@ -12,6 +12,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from zhishi.tasks.pause import require_running, running
 from zhishi.config import excel_node
 from zhishi.core.clock import timestamp
 from .documents import DocumentPlan
@@ -118,7 +119,9 @@ class TwoStageDemo:
         if stage not in ('A','B') or role!=stage:
             raise ValueError('请使用对应的模拟角色确认该阶段。这不是企业身份认证。')
         with self.lock,self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             run = self.row(code)
+            require_running(db, 'two:' + run['uid'])
             if int(version)!=run['version']:
                 raise ValueError('版本不一致，未执行确认。')
             if run[stage.lower()+'_approved_digest']:
@@ -239,16 +242,16 @@ class TwoStageDemo:
             return
         try:
             with self.store.connect() as db:
-                row = db.execute("SELECT * FROM two_stage_runs WHERE state IN ('a_queued','b_queued') ORDER BY created_at LIMIT 1").fetchone()
+                row = db.execute(f"SELECT * FROM two_stage_runs WHERE state IN ('a_queued','b_queued') AND {running('two', 'uid')} ORDER BY created_at LIMIT 1").fetchone()
                 if not row:
                     return
-                running = row['state'].replace('_queued','_running')
+                next_state = row['state'].replace('_queued','_running')
                 claimed = db.execute("UPDATE two_stage_runs SET state=?,updated_at=?,b_attempts=b_attempts+? WHERE uid=? AND state=?",
-                                     (running,timestamp(),int(running=='b_running'),row['uid'],row['state'])).rowcount
+                                     (next_state,timestamp(),int(next_state=='b_running'),row['uid'],row['state'])).rowcount
             if claimed!=1:
                 return
             try:
-                (self.execute_a if running=='a_running' else self.execute_b)(dict(row))
+                (self.execute_a if next_state=='a_running' else self.execute_b)(dict(row))
             except Exception as error:
                 with self.store.connect() as db:
                     db.execute("UPDATE two_stage_runs SET state='failed',error=?,updated_at=? WHERE uid=?",(str(error)[:500],timestamp(),row['uid']))

@@ -1,4 +1,5 @@
 """Durable reminder outbox; channel calls happen outside transactions."""
+from zhishi.tasks.pause import running
 from zhishi.config import OWNER
 from zhishi.core.clock import deadline, stamp
 
@@ -12,7 +13,7 @@ class ReminderService:
     def tick(self):
         """Atomically put due work into an outbox; an unchanged version is reminded once."""
         with self.lock, self.store.connect() as db:
-            tasks = db.execute("SELECT * FROM tasks WHERE owner=? AND status='open' AND next_at IS NOT NULL AND next_at<=?",
+            tasks = db.execute(f"SELECT * FROM tasks WHERE owner=? AND status='open' AND next_at IS NOT NULL AND next_at<=? AND {running('reminder', 'id')}",
                                (OWNER, stamp())).fetchall()
             for task in tasks:
                 text = f"待办提醒 #{task['id']}\n{task['title']}\n原截止：{deadline(task['due']):%m月%d日 %H:%M}\n回复“完成 {task['id']}”或“10 分钟后提醒 {task['id']}”。"
@@ -20,7 +21,7 @@ class ReminderService:
                 db.execute("INSERT OR IGNORE INTO outbox(owner,task_id,version,text,state,created_at,channel) VALUES (?,?,?,?,?,?,?)",
                            (OWNER, task["id"], task["version"], text, "pending", stamp(), channel))
                 db.execute("UPDATE tasks SET next_at=NULL WHERE id=? AND version=?", (task["id"], task["version"]))
-            pending = db.execute("SELECT o.* FROM outbox o JOIN tasks t ON t.id=o.task_id WHERE o.state='pending' AND t.owner=? AND t.status='open' AND t.version=o.version", (OWNER,)).fetchall()
+            pending = db.execute(f"SELECT o.* FROM outbox o JOIN tasks t ON t.id=o.task_id WHERE o.state='pending' AND t.owner=? AND t.status='open' AND t.version=o.version AND {running('reminder', 't.id')}", (OWNER,)).fetchall()
             for row in pending:
                 if row['channel'] == 'wechat':
                     if self.transport and self.transport.enabled and self.transport.route():

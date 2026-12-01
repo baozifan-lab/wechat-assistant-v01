@@ -9,6 +9,7 @@ import subprocess
 import threading
 from datetime import timedelta
 
+from zhishi.tasks.pause import require_running, running
 from zhishi.config import excel_node
 from zhishi.core.clock import now, stamp
 from .documents import DocumentPlan
@@ -112,7 +113,9 @@ class ABCDispatch:
         if stage not in ('A','B'):
             raise ValueError('只有 A、B 需要完成确认，C 仅接收汇报。')
         with self.lock,self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             run = self.row(code)
+            require_running(db, 'abc:' + run['uid'])
             if version!=run['version']:
                 raise ValueError('版本不一致，未执行确认。')
             if run[stage.lower()+'_confirmed_at']:
@@ -203,11 +206,11 @@ class ABCDispatch:
             return
         try:
             with self.lock,self.store.connect() as db:
-                due = db.execute("SELECT * FROM abc_runs WHERE state='scheduled' AND scheduled_at<=? ORDER BY scheduled_at LIMIT 1",(stamp(),)).fetchone()
+                due = db.execute(f"SELECT * FROM abc_runs WHERE state='scheduled' AND scheduled_at<=? AND {running('abc', 'uid')} ORDER BY scheduled_at LIMIT 1",(stamp(),)).fetchone()
                 if due:
                     db.execute("UPDATE abc_runs SET state='a_waiting',updated_at=? WHERE uid=?",(stamp(),due['uid']))
                     self.event(db,due,'A_assigned');self.enqueue(db,due,'A_task')
-                row = db.execute("SELECT * FROM abc_runs WHERE state IN ('a_processing','b_processing') ORDER BY created_at LIMIT 1").fetchone()
+                row = db.execute(f"SELECT * FROM abc_runs WHERE state IN ('a_processing','b_processing') AND {running('abc', 'uid')} ORDER BY created_at LIMIT 1").fetchone()
             if not row:
                 return
             run = dict(row);stage = 'A' if run['state']=='a_processing' else 'B'
@@ -262,7 +265,7 @@ class ABCDispatch:
             return
         try:
             with self.store.connect() as db:
-                row = db.execute("SELECT n.*,r.code FROM abc_notices n JOIN abc_runs r ON r.uid=n.run_uid WHERE n.state='pending' ORDER BY n.id LIMIT 1").fetchone()
+                row = db.execute(f"SELECT n.*,r.code FROM abc_notices n JOIN abc_runs r ON r.uid=n.run_uid WHERE n.state='pending' AND {running('abc', 'r.uid')} ORDER BY n.id LIMIT 1").fetchone()
                 if not row or db.execute("UPDATE abc_notices SET state='sending' WHERE id=? AND state='pending'",(row['id'],)).rowcount!=1:
                     return
             try:

@@ -54,16 +54,17 @@ class RuntimeTests(unittest.TestCase):
 
     def test_static_modules_and_existing_routes(self):
         _, base, _ = self.serve('static.db')
-        for route in ['/', '/work', '/wechat', '/two-stage', '/abc', '/ai-workflow', '/wechat2']:
+        for route in ['/', '/work', '/wechat', '/two-stage', '/abc', '/ai-workflow', '/wechat2', '/accounts']:
             with urllib.request.urlopen(base+route) as response:
                 html = response.read().decode()
                 self.assertIn('type="module" src="/static/workbench.js"', html)
                 self.assertNotIn('__PILOT_TOKEN__', html)
-        for name in ['api.js','ui.js','app.js','workbench.js','navigation.js','workflow.js','two_stage.js','abc.js','styles.css']:
+        for name in ['api.js', 'workbench.js', 'navigation.js', 'accounts.js', 'admin.js', 'styles.css', 'admin.css']:
             with urllib.request.urlopen(base+'/static/'+name) as response:
                 self.assertEqual(response.status, 200)
                 self.assertIn('text/css' if name.endswith('.css') else 'text/javascript', response.headers['Content-Type'])
-        for route in ['/static/../app.py','/static/not-registered.js','/api/workflows','/api/abc']:
+        for route in ['/static/../app.py', '/static/not-registered.js', '/static/app.js', '/index-old.html',
+                      '/api/workflows', '/api/abc']:
             with self.assertRaises(urllib.error.HTTPError) as error:
                 urllib.request.urlopen(base+route)
             self.assertEqual(error.exception.code, 404)
@@ -125,8 +126,8 @@ class RuntimeTests(unittest.TestCase):
             html = response.read().decode()
             self.assertIn('/static/workbench.js', html)
             self.assertNotIn('__PILOT_TOKEN__', html)
-        with urllib.request.urlopen(base+'/static/ai_dispatch.js') as response:
-            self.assertEqual(response.status, 200)
+        with urllib.request.urlopen(base+'/static/workbench.js') as response:
+            self.assertIn('/api/ai-dispatch', response.read().decode())
         with self.assertRaises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(base+'/api/ai-dispatch')
         self.assertEqual(error.exception.code, 404)

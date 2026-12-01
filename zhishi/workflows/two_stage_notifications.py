@@ -2,6 +2,7 @@
 import json
 import threading
 
+from zhishi.tasks.pause import running
 from zhishi.core.clock import timestamp
 from .files import scoped
 
@@ -58,9 +59,9 @@ class TwoStageNotifications:
             return
         try:
             with self.store.connect() as db:
-                row = db.execute('''SELECT n.*,r.code FROM two_stage_notices n
+                row = db.execute(f'''SELECT n.*,r.code FROM two_stage_notices n
                     JOIN two_stage_runs r ON r.uid=n.run_uid
-                    WHERE n.state='pending' AND r.notice_enabled=1 AND
+                    WHERE n.state='pending' AND r.notice_enabled=1 AND {running('two', 'r.uid')} AND
                     ((n.kind='a_review' AND r.state='a_review') OR
                      (n.kind='b_review' AND r.state='b_review') OR
                      (n.kind='completed' AND r.state='completed') OR

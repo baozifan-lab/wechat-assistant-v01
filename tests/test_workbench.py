@@ -197,8 +197,67 @@ class WorkbenchTests(unittest.TestCase):
             self.request('/api/console/reminder', data)
             self.request('/api/console/reminder', data)
         state = self.request('/api/console')
-        self.assertEqual(state['dashboard'], {'open': 0, 'done': 1, 'blocked': 0, 'cancelled': 1, 'scheduled': 0})
+        self.assertEqual(state['dashboard'], {'open': 0, 'done': 1, 'blocked': 0, 'cancelled': 1, 'paused': 0, 'scheduled': 0})
         self.assertTrue(all(not task['actions'] and task['next_at'] is None for task in state['tasks']))
+
+    def test_pause_keeps_due_reminder_pending_until_resumed(self):
+        self.create()
+        path = '/api/console/task/pause'
+        pause = {'id': 'reminder:1', 'action': 'pause', 'request_id': 'pause-reminder-test'}
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request(path, pause, token=False)
+        error.exception.close()
+        self.request(path, pause)
+        with self.pilot.connect() as db:
+            db.execute('UPDATE tasks SET next_at=?', (stamp(now() - timedelta(minutes=1)),))
+        self.pilot.tick()
+        self.assertEqual(self.pilot.state()['outbox'], [])
+        state = self.request('/api/console')
+        self.assertTrue(state['tasks'][0]['paused'])
+        self.assertEqual(state['dashboard']['paused'], 1)
+        self.request(path, dict(pause, action='resume', request_id='resume-reminder-test'))
+        self.request(path, pause)
+        self.pilot.tick()
+        self.pilot.tick()
+        outbox = self.pilot.state()['outbox']
+        self.assertEqual([row['state'] for row in outbox], ['demo_delivered'])
+
+    def test_pause_and_resume_ai_notifications_and_replies_at_same_stage(self):
+        flow = self.pilot.ai_dispatch
+        code = flow.start('test-product', 'start-paused-ai-test')
+        path = '/api/console/task/pause'
+        pause = {'id': 'ai:' + code, 'action': 'pause', 'request_id': 'pause-ai-task-test'}
+        self.request(path, pause)
+        flow.notify_tick()
+        self.assertEqual(flow.state()['runs'][0]['notices'][0]['state'], 'pending')
+        self.request(path, dict(pause, action='resume', request_id='resume-ai-task-test'))
+        flow.notify_tick()
+        self.assertEqual(flow.state()['runs'][0]['notices'][0]['state'], 'demo_delivered')
+        flow.submit(code, 'manager', '开始吧', 'paused-ai-reply-test')
+        self.request(path, dict(pause, request_id='pause-ai-reply-test'))
+        flow.work_tick()
+        self.assertEqual(flow.row(code)['state'], 'manager_wait')
+        self.request(path, dict(pause, action='resume', request_id='resume-ai-reply-test'))
+        flow.work_tick()
+        self.assertEqual(flow.row(code)['state'], 'employee1_wait')
+
+    def test_paused_staff_order_never_dispatches_until_resumed(self):
+        created = self.request('/api/console/task/create', {
+            'title': '测试安排', 'template': 'custom', 'assignees': ['existing-primary'],
+            'due': stamp(now() + timedelta(hours=1)), 'request_id': 'create-paused-order-test',
+        })
+        ident = created['id']
+        path = '/api/console/task/pause'
+        self.request(path, {'id': ident, 'action': 'pause', 'request_id': 'pause-staff-order-test'})
+        with self.pilot.connect() as db:
+            db.execute('UPDATE work_orders SET due=?', (stamp(now() - timedelta(minutes=1)),))
+        self.pilot.work_orders.tick()
+        task = next(item for item in self.request('/api/console')['tasks'] if item['id'] == ident)
+        self.assertEqual((task['status'], task['state'], task['staff'][0]['delivery']), ('paused', 'scheduled', 'pending'))
+        self.request(path, {'id': ident, 'action': 'resume', 'request_id': 'resume-staff-order-test'})
+        self.pilot.work_orders.tick()
+        task = next(item for item in self.request('/api/console')['tasks'] if item['id'] == ident)
+        self.assertEqual((task['paused'], task['state']), (False, 'open'))
 
     def test_ai_and_reminders_share_overview_but_ai_cannot_be_checked_done(self):
         self.create()

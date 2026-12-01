@@ -5,7 +5,7 @@ from pathlib import Path
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE_DIRS = {'zhishi','web','tests','scripts','docs','integrations','workflows','projects'}
+SOURCE_DIRS = {'zhishi','web','tests','scripts','docs','integrations','workflows','projects','migrations'}
 EXCLUDE_DIRS = {'node_modules','__pycache__','模拟收件箱','样例预览','.git'}
 SOURCE_SUFFIXES = {'.py','.mjs','.js','.html','.css','.md','.ps1','.yaml','.json','.sql','.xlsx','.csv','.png'}
 ROOT_FILES = {

@@ -1,0 +1,26 @@
+{
+  "tasks": [
+    {
+      "id": "product-investigation",
+      "title": "商品排查：负责人确认、员工1准备、员工2比对、校验后汇报",
+      "project_document": "项目说明.md",
+      "enabled": true,
+      "schedule": {
+        "kind": "manual"
+      },
+      "roles": {
+        "manager": "local",
+        "employee1": "local",
+        "employee2": "local"
+      },
+      "allow_shared_routes": false,
+      "input_directory": "projects/ai-dispatch/输入",
+      "source": "file",
+      "skills": {
+        "employee1": "product.inputs.v1",
+        "employee2": "product.compare.v1",
+        "final": "product.verify.v1"
+      }
+    }
+  ]
+}

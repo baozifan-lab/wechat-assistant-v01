@@ -16,14 +16,14 @@ STATIC_FILES = {
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/static/admin.css": ("admin.css", "text/css; charset=utf-8"),
     **{f"/static/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
-       for name in ("api", "ui", "app", "workbench", "accounts", "navigation", "workflow", "two_stage", "abc", "ai_dispatch", "admin")},
+       for name in ("api", "workbench", "accounts", "navigation", "admin")},
 }
 
 # Only fixed route names become metric labels. Queries can contain access tokens.
 API_ROUTES = frozenset('''/api/health /api/state /api/chat /api/settings
     /api/accounts /api/accounts/save /api/accounts/connect /api/accounts/pause /api/accounts/delete /api/accounts/restore /api/accounts/qr
     /api/console /api/console/reminder /api/console/chat /api/console/legacy-action /api/console/invoice/start /api/console/invoice/asset /api/console/task/close
-    /api/console/task/create /api/console/task/update /api/console/file/replace /api/console/file/version
+    /api/console/task/create /api/console/task/update /api/console/task/pause /api/console/file/replace /api/console/file/version
     /api/workflows /api/two-stage /api/abc /api/abc/asset /api/two-stage/asset /api/workflow/asset
     /api/wechat/login /api/wechat/inbound /api/wechat/connect /api/wechat2/status /api/wechat2/connect
     /api/ai-dispatch /api/ai-dispatch/preview /api/ai-dispatch/asset /api/ai-dispatch/start
@@ -282,6 +282,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.pilot.work_orders.create(data)
             elif path == '/api/console/task/update':
                 result = self.pilot.work_orders.update(data)
+            elif path == '/api/console/task/pause':
+                result = self.pilot.workbench.set_task_pause(data)
             elif path == '/api/console/file/replace':
                 result = self.pilot.corrections.replace(data)
             elif path == '/api/console/invoice/start' and self.pilot.invoice_demo:

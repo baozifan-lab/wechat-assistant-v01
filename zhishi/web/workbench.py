@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlencode
 
+from zhishi.tasks.pause import require_running
 from zhishi.workflows.ai_dispatch.service import WAITING, ROLE_NAMES, expected_role
 from zhishi.workflows.daily_summary import INVOICE_LABELS
 
@@ -19,6 +20,63 @@ DELIVERY_LABELS = {
 class Workbench:
     def __init__(self, pilot, root):
         self.pilot, self.root = pilot, Path(root)
+
+    @staticmethod
+    def _can_pause(task):
+        if task['status'] not in ('open', 'blocked'):
+            return False
+        return task['state'] not in ('blocked', 'failed', 'rejected') or task['kind'] == 'order'
+
+    def set_task_pause(self, data):
+        ident, operation, request = data.get('id'), data.get('action'), data.get('request_id')
+        if not isinstance(ident, str) or operation not in ('pause', 'resume') or not isinstance(request, str) or not 8 <= len(request) <= 100:
+            raise ValueError('请选择有效任务和操作。')
+        kind, _, code = ident.partition(':')
+        p = self.pilot
+        locks = {
+            'reminder': lambda: [p.lock],
+            'order': lambda: [p.work_orders.lock],
+            'ai': lambda: [p.ai_dispatch.worker_lock, p.ai_dispatch.send_lock, p.ai_dispatch.lock],
+            'invoice': lambda: [p.invoice_demo.lock],
+            'work': lambda: [p.workflow.tick_lock, p.workflow.lock],
+            'two': lambda: [p.two_stage.worker_lock, p.two_stage.notifications.lock, p.two_stage.lock],
+            'abc': lambda: [p.abc.worker_lock, p.abc.notice_lock, p.abc.lock],
+        }
+        if kind not in locks or not code:
+            raise ValueError('找不到任务。')
+        fingerprint = [ident, operation]
+        with ExitStack() as stack:
+            for lock in locks[kind]():
+                if not lock.acquire(blocking=False):
+                    raise ValueError('任务正在处理或发送通知，请稍后重试。')
+                stack.callback(lock.release)
+            with p.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                saved = db.execute('SELECT response FROM requests WHERE id=?', (request,)).fetchone()
+                if saved:
+                    response = json.loads(saved['response'])
+                    if response.get('_pause') != fingerprint:
+                        raise ValueError('操作编号已用于其他请求。')
+                    return {'reply': response['reply']}
+                task = next((t for t in self.state()['tasks'] if t['id'] == ident), None)
+                if not task:
+                    raise ValueError('找不到任务。')
+                if operation == 'pause':
+                    if not task['paused'] and not task['can_pause']:
+                        raise ValueError('当前任务状态不支持中止。')
+                    if kind == 'reminder' and db.execute("SELECT 1 FROM outbox WHERE task_id=? AND state='sending'", (code,)).fetchone():
+                        raise ValueError('提醒正在发送，请稍后重试。')
+                    if kind == 'invoice' and db.execute("SELECT 1 FROM invoice_demo_notices WHERE code=? AND state='sending'", (code,)).fetchone():
+                        raise ValueError('通知正在发送，请稍后重试。')
+                    db.execute('INSERT OR IGNORE INTO task_pauses VALUES (?)', (ident,))
+                    reply = '任务已中止，当前进度已保留。'
+                else:
+                    if not task['paused'] and not task['can_pause']:
+                        raise ValueError('当前任务状态不支持继续。')
+                    db.execute('DELETE FROM task_pauses WHERE task_id=?', (ident,))
+                    reply = '任务已继续。'
+                db.execute('INSERT INTO requests VALUES (?,?)', (request, json.dumps({'reply': reply, '_pause': fingerprint})))
+        return {'reply': reply}
 
     def _channel(self, name, transport):
         directory = self.root / 'data'
@@ -200,13 +258,19 @@ class Workbench:
         items = [self._reminder(t) for t in base['tasks']] + [self._ai(r) for r in ai['runs']] + self._invoices() + self._legacy()
         if getattr(self.pilot, 'work_orders', None):
             items += self.pilot.work_orders.items()
+        with self.pilot.connect() as db:
+            paused = {row['task_id'] for row in db.execute('SELECT task_id FROM task_pauses')}
         for item in items:
             item.setdefault('code', item['id'].split(':',1)[1])
+            item['paused'] = item['id'] in paused
+            item['can_pause'] = self._can_pause(item) and not item['paused']
             if item['kind'] in ('ai', 'invoice') and getattr(self.pilot, 'corrections', None):
                 item['file_versions'] = self.pilot.corrections.history(item['id'])
-                item['can_replace'] = item['status'] != 'cancelled' and (item['kind'] == 'ai' or bool(item.get('download')))
+                item['can_replace'] = not item['paused'] and item['status'] != 'cancelled' and (item['kind'] == 'ai' or bool(item.get('download')))
+            if item['paused']:
+                item.update(status='paused', state_label='已中止', actions=[])
         items.sort(key=lambda t: (t['updated_at'], t['id']), reverse=True)
-        counts = {key: sum(t['status'] == key for t in items) for key in ('open', 'done', 'blocked', 'cancelled')}
+        counts = {key: sum(t['status'] == key for t in items) for key in ('open', 'done', 'blocked', 'cancelled', 'paused')}
         counts['scheduled'] = sum(bool(t.get('next_at')) and t['status'] == 'open' for t in items)
         templates = []
         for task in ai['tasks']:
@@ -226,7 +290,7 @@ class Workbench:
         channels = [self._channel('primary', self.pilot.transport), self._channel('employee2', self.pilot.employee2_transport)]
         employees = [{'id':r['id'],'name':r['name']} for r in self.pilot.accounts.rows()] if getattr(self.pilot, 'accounts', None) else []
         return {'now': base['now'], 'dashboard': counts, 'tasks': items, 'templates': templates, 'employees': employees,
-                'messages': base['messages'], 'outbox': base['outbox'],
+                'messages': base['messages'],
                 'settings': {'workflow_model': ai['model'], 'reminder': base['settings'],
                              'channels': channels, 'task_config_error': ai['config_error']}}
 
@@ -270,6 +334,7 @@ class Workbench:
                 row = db.execute(f'SELECT state FROM {table} WHERE uid=?', (uid,)).fetchone()
                 if not row:
                     raise ValueError('找不到任务。')
+                require_running(db, ident)
                 if row['state']=='cancelled':
                     return '任务已关闭，后续流程不会继续。'
                 if row['state'] in ('delivered','completed','superseded') or row['state'] != expected_state:

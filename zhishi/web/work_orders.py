@@ -4,6 +4,7 @@ import re
 import secrets
 import threading
 
+from zhishi.tasks.pause import require_running, running
 from zhishi.core.clock import now, stamp, deadline
 
 
@@ -93,7 +94,7 @@ class WorkOrders:
             return
         try:
             with self.pilot.connect() as db:
-                rows = [dict(r) for r in db.execute("SELECT * FROM work_orders WHERE state='scheduled' AND due<=? ORDER BY due", (stamp(),))]
+                rows = [dict(r) for r in db.execute(f"SELECT * FROM work_orders WHERE state='scheduled' AND due<=? AND {running('order', 'code')} ORDER BY due", (stamp(),))]
             for row in rows:
                 try:
                     linked = None
@@ -114,7 +115,7 @@ class WorkOrders:
                         db.execute("UPDATE work_orders SET state='blocked',error=?,revision=revision+1,updated=? WHERE code=?", (str(exc), stamp(), row['code']))
                         self.record(db, 'order:' + row['code'], 'assistant', '派发受阻：' + str(exc))
             with self.pilot.connect() as db:
-                items = [dict(r) for r in db.execute("SELECT s.*,o.title FROM work_order_staff s JOIN work_orders o USING(code) WHERE o.state='open' AND s.delivery='pending'")]
+                items = [dict(r) for r in db.execute(f"SELECT s.*,o.title FROM work_order_staff s JOIN work_orders o USING(code) WHERE o.state='open' AND s.delivery='pending' AND {running('order', 'o.code')}")]
             for item in items:
                 try:
                     channel, _ = self.channel(item['account_id'])
@@ -141,6 +142,7 @@ class WorkOrders:
             row = db.execute('SELECT * FROM work_orders WHERE code=?', (ident.removeprefix('order:'),)).fetchone()
             if not row or data.get('revision') != row['revision']:
                 raise ValueError('任务已变化，请刷新后操作。')
+            require_running(db, 'order:' + row['code'])
             if action == 'retry' and row['state'] == 'blocked':
                 db.execute("UPDATE work_orders SET state='scheduled',error='',revision=revision+1 WHERE code=?", (row['code'],))
             elif action == 'cancel' and row['state'] in ('scheduled', 'blocked', 'open'):

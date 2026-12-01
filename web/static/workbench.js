@@ -13,10 +13,12 @@ const el = (tag, cls, text) => {
 const formatTime = value => value ? new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false
 }).format(new Date(value)) : '';
+function visibleTaskNote(text) {
+  return (text || '').replace(/(?:已提交微信通道，尚无手机可见／已读确认|工作流 AI API 尚未配置，未联系任何角色)。?/g, '').trim();
+}
 let state, filter = 'all', route = routeFor(location.pathname, location.hash);
 let refreshing = false, sending = false, configDirty = false, configBusy = false, reminderDirty = false;
-let chatTarget = 'assistant', chatRevision = null, detailSnapshot = '', chatSnapshot = '', taskSnapshot = '', dashboardSnapshot = '', toastTimer;
-let previewLoaded = false;
+let chatTarget = null, chatRevision = null, detailSnapshot = '', chatSnapshot = '', taskSnapshot = '', dashboardSnapshot = '', toastTimer;
 let replacingTask = null;
 const drafts = new Map();
 
@@ -63,23 +65,29 @@ function navigate(page, params) {
   if (location.hash === hash) applyRoute(); else location.hash = hash;
 }
 function selectedTask(id) { return state?.tasks.find(t => t.id === id); }
+function taskRouteParams(task) {
+  return {task, kind: route.kind === 'all' ? null : route.kind};
+}
 function applyRoute() {
   route = routeFor(location.pathname, location.hash);
+  const navPage = route.page === 'chat' ? 'dashboard' : route.page;
   for (const item of document.querySelectorAll('.nav-link')) {
-    const active = item.dataset.page === route.page;
+    const active = item.dataset.page === navPage;
     item.classList.toggle('active', active);
-    if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
+    if (active) item.setAttribute('aria-current', route.page === navPage ? 'page' : 'location'); else item.removeAttribute('aria-current');
   }
   for (const page of document.querySelectorAll('.page')) page.classList.toggle('active', page.id === 'page-' + route.page);
+  if ((route.page !== 'dashboard' || !route.task) && $('workModal').open) $('workModal').close();
+  if (route.page === 'dashboard') renderTasks();
   document.dispatchEvent(new CustomEvent('zhishi:page', {detail: route.page}));
-  if (route.page === 'chat') chooseConversation(route.task || 'assistant');
-  if (route.page === 'tasks') renderTasks();
-  if (route.page === 'tasks' && route.task && state) showDetail(route.task);
-  else if ($('workModal').open) $('workModal').close();
-  if (route.preview) $('message-preview').open = true;
+  if (route.page === 'chat') {
+    $('backToTasks').href = hashFor('tasks', taskRouteParams());
+    chooseConversation(route.task);
+  }
+  if (route.page === 'dashboard' && route.task && state) showDetail(route.task);
 }
 
-async function action(path, data, source) {
+async function action(path, data, source, feedback = toast) {
   if (source?.disabled) return false;
   let originalContent;
   if (source) {
@@ -92,9 +100,9 @@ async function action(path, data, source) {
   }
   try {
     const result = await api(path, data);
-    toast(result.reply || (result.code ? '流程已启动，负责人通知已排队。' : '操作已完成'));
+    feedback(result.reply || (result.code ? '流程已启动，负责人通知已排队。' : '操作已完成'));
     await refresh(true); return result;
-  } catch (error) { toast(error.message); return false; }
+  } catch (error) { feedback(error.message); return false; }
   finally {
     if (source) {
       delete source.dataset.busy;
@@ -118,7 +126,7 @@ async function download(path, name) {
     a.href = url; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (error) { toast(error.message); }
 }
-function taskRow(task, compact = false) {
+function taskRow(task) {
   const item = el('div', 'task-item' + (task.status === 'done' ? ' completed' : ''));
   item.dataset.status = task.status;
   const mark = el('span', 'task-state-mark'); mark.setAttribute('aria-hidden', 'true');
@@ -137,17 +145,18 @@ function taskRow(task, compact = false) {
   mark.append(icon);
   const content = el('div', 'task-content');
   const heading = el('div', 'task-heading');
-  heading.append(el('div', 'task-title', task.display_name || task.title), el('span', 'task-state-label', task.state_label));
+  const title = task.version === undefined ? task.display_name || task.title : task.title + ' · V' + task.version;
+  heading.append(el('div', 'task-title', title), el('span', 'task-state-label', task.state_label));
   content.append(heading);
-  const meta = [task.kind_label, '编号 ' + task.code, task.owner].filter(Boolean);
+  const meta = [task.kind_label, task.owner].filter(Boolean);
   if (task.due) meta.push('截止 ' + formatTime(task.due));
   if (task.next_at) meta.push('下次提醒 ' + formatTime(task.next_at));
   content.append(el('div', 'task-meta', meta.join(' · ')));
   const actions = el('div', 'task-actions');
-  const detail = button('查看详情', () => navigate('tasks', {task: task.id}), 'task-action-btn');
-  detail.setAttribute('aria-label', '查看详情：' + (task.display_name || task.title)); actions.append(detail);
-  if (!compact && task.messages) actions.append(button('对话记录', () => navigate('chat', {task: task.id}), 'task-action-btn'));
-  if (!compact && task.kind === 'reminder') {
+  const detail = button('查看详情', () => navigate('tasks', taskRouteParams(task.id)), 'task-action-btn');
+  detail.setAttribute('aria-label', '查看详情：' + title); actions.append(detail);
+  if (task.messages) actions.append(button('对话记录', () => navigate('chat', taskRouteParams(task.id)), 'task-action-btn'));
+  if (task.kind === 'reminder') {
     for (const [kind, label] of [['done', '完成'], ['snooze', '10分钟后'], ['cancel', '取消']]) {
       if (!task.actions.includes(kind)) continue;
       const b = button(label, () => reminderAction(task, kind, b), 'task-action-btn'); actions.append(b);
@@ -163,14 +172,14 @@ function renderDashboard() {
   $('stat-channel').textContent = state.settings.channels.some(c => c.online) ? '微信' : '本地';
   $('navTaskCount').textContent = d.open + d.blocked;
   $('navTaskCount').hidden = d.open + d.blocked === 0;
-  // Recent tasks and charts share the selected overview scope in admin.js.
 }
 function renderTasks() {
   if (!state) return;
   const query = $('taskSearch').value.trim().toLowerCase(), from = $('taskStartDate').value, until = $('taskEndDate').value;
   const invalid = Boolean(from && until && from > until);
   $('taskSearchError').hidden = !invalid;
-  const signature = JSON.stringify([state.tasks, state.templates, state.settings.task_config_error, filter, route.kind, query, from, until]);
+  const configError = visibleTaskNote(state.settings.task_config_error);
+  const signature = JSON.stringify([state.tasks, state.templates, configError, filter, route.kind, query, from, until]);
   if (taskSnapshot === signature) return;
   taskSnapshot = signature;
   const area = $('tasksList'); area.replaceChildren();
@@ -178,7 +187,7 @@ function renderTasks() {
     const date = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit'}).format(new Date(t.created_at));
     return !invalid && (!query || [t.id,t.code,t.title,t.display_name].filter(Boolean).join(' ').toLowerCase().includes(query)) &&
       (!from || date >= from) && (!until || date <= until) &&
-      (filter === 'all' || (filter === 'history' ? ['work', 'two', 'abc'].includes(t.kind) : t.status === filter)) && (route.kind === 'all' || t.kind === route.kind);
+      (filter === 'all' || t.status === filter) && (route.kind === 'all' || t.kind === route.kind);
   });
   $('taskResultCount').textContent = `显示 ${tasks.length} / ${state.tasks.length} 项`;
   if (route.kind !== 'all') area.append(button('显示全部任务', () => navigate('tasks'), 'task-action-btn clear-kind'));
@@ -186,12 +195,10 @@ function renderTasks() {
   for (const tab of document.querySelectorAll('.filter-btn')) tab.setAttribute('aria-pressed', String(tab.dataset.filter === filter));
   if (!tasks.length) area.append(el('p', 'empty-state', '当前筛选下没有任务。'));
   const templates = $('workflowTemplates'); templates.replaceChildren();
-  if (state.settings.task_config_error) templates.append(el('p', 'error-text', state.settings.task_config_error));
+  if (configError) templates.append(el('p', 'error-text', configError));
   for (const task of state.templates) {
     const row = el('div', 'template-row'), content = el('div');
-    const schedule = task.schedule;
-    content.append(el('strong', '', task.next_display_name || task.title), el('p', 'form-help', task.channel_label + ' · ' +
-      (task.next_display_name || schedule.kind === 'manual' ? '按需启动' : schedule.kind === 'daily' ? '每天 ' + schedule.at + '（北京时间）' : '单次 ' + formatTime(schedule.at) + '（北京时间）')));
+    content.append(el('strong', '', task.next_display_name || task.title));
     const start = button('安排任务', async () => {
       openTaskModal(task.id);
     }, 'btn btn-primary');
@@ -202,122 +209,244 @@ function renderTasks() {
   if (!state.templates.length) templates.append(el('p', 'form-help', '尚无可用 AI 任务模板。'));
 }
 
+function appendDetailSection(area, title, children) {
+  if (!children.length) return;
+  const section = el('details', 'task-detail-section');
+  const content = el('div', 'task-detail-section-body');
+  content.append(...children);
+  section.append(el('summary', '', title), content);
+  area.append(section);
+}
+
+function exportTaskConversation(task) {
+  const title = task.display_name || task.title;
+  const lines = [title, '任务编号：' + task.code, ''];
+  for (const record of task.messages) {
+    const time = record.at || record.created_at;
+    const speaker = record.role === 'user' ? '人员回复' : '知事';
+    const context = [time, speaker, record.status, record.estimated ? '历史记录，按阶段还原顺序' : ''].filter(Boolean);
+    lines.push(context.join(' · '), record.text);
+    const detail = visibleTaskNote(record.detail);
+    if (detail) lines.push(detail);
+    lines.push('');
+  }
+  const blob = new Blob(['\ufeff', lines.join('\r\n')], {type: 'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const link = el('a');
+  link.href = url;
+  link.download = '任务对话-' + String(task.code).replace(/[^\w-]/g, '-') + '.txt';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function renderDetailActions(footer, task, actions, extra) {
+  const controls = el('div', 'task-detail-controls');
+  for (const [operation, label, allowed] of [['pause', '中止任务', task.can_pause], ['resume', '继续任务', task.paused]]) {
+    const control = button(label, () => action('/api/console/task/pause', {
+      id: task.id, action: operation, request_id: crypto.randomUUID()
+    }, control, text => {
+      if ($('workDetail').dataset.taskId !== task.id || !$('workModal').open) return;
+      const feedback = $('workFeedback');
+      feedback.textContent = text;
+      feedback.hidden = false;
+    }), 'btn-secondary');
+    control.disabled = !allowed;
+    controls.append(control);
+  }
+  const exportConversation = button('导出对话', () => exportTaskConversation(task), 'btn-secondary');
+  exportConversation.disabled = !task.messages?.length;
+  if (exportConversation.disabled) exportConversation.title = '暂无对话记录';
+  controls.append(exportConversation);
+  footer.append(controls);
+  const [primary, secondary, ...rest] = actions;
+  const additional = [...rest, ...extra];
+  if (additional.length) {
+    const more = el('details', 'task-detail-more');
+    const trigger = el('summary', 'btn-secondary', '更多操作');
+    const menu = el('div', 'task-detail-menu');
+    menu.append(...additional);
+    menu.addEventListener('click', event => {
+      if (event.target.closest('button')) {
+        const restoreFocus = menu.contains(document.activeElement) || document.activeElement === document.body;
+        more.open = false;
+        if (restoreFocus) trigger.focus();
+      }
+    });
+    more.append(trigger, menu);
+    footer.append(more);
+  }
+  if (primary) {
+    const main = el('div', 'task-detail-actions');
+    primary.className = 'btn-primary';
+    if (secondary) main.append(secondary);
+    main.append(primary);
+    footer.append(main);
+  }
+}
+
+function staffProgress(task) {
+  const section = el('section', 'task-detail-staff');
+  section.append(el('h3', '', '员工进度'));
+  const states = {pending: '未接单', acknowledged: '已接单', done: '已完成'};
+  const deliveries = {pending: '等待派发', blocked: '派发受阻', unknown: '发送结果未知',
+    sending: '正在发送', submitted_unverified: '已提交微信，送达未确认'};
+  for (const person of task.staff) {
+    const row = el('div', 'staff-progress'), info = el('div');
+    info.append(el('strong', '', person.name),
+      el('p', 'form-help', states[person.state] + ' · ' + (deliveries[person.delivery] || person.delivery)));
+    const detail = visibleTaskNote(person.detail);
+    if (detail) info.append(el('p', 'form-help', detail));
+    row.append(info);
+    if (!task.paused && task.state === 'open' && person.state !== 'done') {
+      const controls = el('div', 'task-detail-staff-actions');
+      const options = [['ack', '代记已接单'], ['done', '代记已完成']];
+      if (person.delivery === 'blocked') options.push(['retry-delivery', '重试派单']);
+      for (const [operation, label] of options) {
+        const b = button(label, () => action('/api/console/task/update', {
+          id: task.id, revision: task.revision, account_id: person.account_id, action: operation
+        }, b), 'task-action-btn');
+        controls.append(b);
+      }
+      row.append(controls);
+    }
+    section.append(row);
+  }
+  return section;
+}
+
 function showDetail(id) {
   const task = selectedTask(id);
   if (!task) { toast('找不到这项任务。'); return; }
-  $('workTitle').textContent = task.display_name || task.title;
+  const modal = $('workModal'), area = $('workDetail'), footer = $('workActions');
   const signature = JSON.stringify(task);
   if (signature !== detailSnapshot) {
     detailSnapshot = signature;
-    const area = $('workDetail'); area.replaceChildren();
-    area.append(el('p', 'status-badge', task.state_label), el('p', 'detail-text', task.summary));
-    area.append(el('p', 'form-help', '任务编号：' + task.code + ' · 创建时间：' + formatTime(task.created_at)));
+    const sameTask = area.dataset.taskId === id && modal.open;
+    const expanded = sameTask ? [...area.querySelectorAll('.task-detail-section[open] > summary')].map(s => s.textContent) : [];
+    const scrollTop = sameTask ? area.scrollTop : 0;
+    if (!sameTask) $('workFeedback').hidden = true;
+    area.dataset.taskId = id;
+    $('workTitle').textContent = task.display_name || task.title;
+    $('workStatus').textContent = task.state_label;
+    $('workStatus').dataset.status = task.status;
+    area.replaceChildren();
+    footer.replaceChildren();
+
+    const overview = el('div', 'task-detail-overview');
+    if (task.summary) overview.append(el('p', 'detail-text', task.summary));
+    const error = visibleTaskNote(task.error);
+    if (error) overview.append(el('p', 'error-text', error));
+    if (task.reply_hint && ['open', 'blocked'].includes(task.status)) overview.append(el('p', 'form-help', task.reply_hint));
+    const meta = ['任务编号 ' + task.code, '创建于 ' + formatTime(task.created_at)];
+    if (task.due) meta.push((task.kind === 'order' ? '安排于 ' : '截止于 ') + formatTime(task.due));
+    if (task.kind === 'reminder' && task.next_at && task.next_at !== task.due) meta.push('下次提醒 ' + formatTime(task.next_at));
+    if (task.channel_label) meta.push(task.channel_label);
+    const metadata = el('div', 'task-detail-meta');
+    metadata.append(...meta.map(value => el('span', '', value)));
+    overview.append(metadata);
+    area.append(overview);
+
+    const actions = [], extra = [];
     if (task.can_replace) {
-      if (task.kind === 'ai' && task.state === 'blocked') area.append(el('p', 'form-help', '如需更正文件，请上传修正版，并选择需要替换的员工输入文件。保存后将重新检查和核对。'));
-      area.append(button('上传文件更正任务', () => openFileReplace(task)));
+      const replace = button('上传文件更正任务', () => openFileReplace(task));
+      if (task.kind === 'ai' && task.state === 'blocked') actions.push(replace);
+      else extra.push(replace);
     }
-    if (task.file_versions?.length) {
-      const history = el('details'); history.append(el('summary', '', '文件更正记录（' + task.file_versions.length + '）'));
-      for (const file of task.file_versions) {
-        const row = el('div', 'file-version');
-        row.append(el('p', '', formatTime(file.created) + ' · ' + file.name), el('p', 'form-help', file.reason),
-          button('下载此版', () => download('/api/console/file/version?id=' + file.id, file.name), 'task-action-btn'));
-        history.append(row);
-      }
-      area.append(history);
-    }
-    if (task.error) area.append(el('p', 'error-text', task.error));
-    if (task.channel_label) area.append(el('p', 'form-help', task.channel_label));
+    appendDetailSection(area, '文件更正记录', (task.file_versions || []).map(file => {
+      const row = el('div', 'file-version');
+      row.append(el('p', '', formatTime(file.created) + ' · ' + file.name), el('p', 'form-help', file.reason),
+        button('下载此版', () => download('/api/console/file/version?id=' + file.id, file.name), 'task-action-btn'));
+      return row;
+    }));
     if (task.actions.includes('close')) {
       const close = button('关闭任务', async () => {
         if (!window.confirm('关闭后将停止后续流程和待发送通知，已经发送的消息无法撤回。确定关闭吗？')) return;
         await action('/api/console/task/close', {id: task.id, state: task.state,
           ...(task.revision !== undefined ? {revision: task.revision} : {}), request_id: crypto.randomUUID()}, close);
       });
-      area.append(close);
+      extra.push(close);
     }
+
     if (task.kind === 'ai') {
-      area.append(el('p', 'detail-text', task.reply_hint));
-      area.append(button('查看任务对话', () => navigate('chat', {task: task.id}), 'btn btn-primary'));
       if (task.actions.includes('retry')) {
-        const b = button('重试最新失败回复', () => action('/api/ai-dispatch/retry-reply', {
-          code: task.id.slice(3), request_id: task.retry_request_id}, b)); area.append(b);
+        const retry = button('重试最新失败回复', () => action('/api/ai-dispatch/retry-reply', {
+          code: task.id.slice(3), request_id: task.retry_request_id
+        }, retry));
+        actions.unshift(retry);
       }
-      if (task.download) area.append(button('下载核查结果', () => download(task.download, '商品交集核查.csv')));
-      const notices = el('details'); notices.open = true; notices.append(el('summary', '', '任务通知与协作内容'));
-      for (const m of task.messages) notices.append(message(m)); area.append(notices);
-      if (task.project_brief) {
-        const brief = el('details'); brief.append(el('summary', '', '本次使用的项目说明'), el('pre', '', task.project_brief.text)); area.append(brief);
-      }
-      const records = el('details'); records.append(el('summary', '', '处理记录'));
-      for (const event of task.events) records.append(el('p', 'form-help', formatTime(event.created) + ' · ' + event.detail)); area.append(records);
+      if (task.download) actions.push(button('下载核查结果', () => download(task.download, '商品交集核查.csv')));
+      appendDetailSection(area, '任务通知与协作内容', task.messages.map(message));
+      if (task.project_brief) appendDetailSection(area, '本次使用的项目说明', [el('pre', '', task.project_brief.text)]);
+      const events = task.events.flatMap(event => {
+        const detail = visibleTaskNote(event.detail);
+        return detail ? [el('p', 'form-help', formatTime(event.created) + ' · ' + detail)] : [];
+      });
+      appendDetailSection(area, '处理记录', events);
     } else if (task.kind === 'invoice') {
-      area.append(button('查看任务对话', () => navigate('chat', {task: task.id}), 'btn btn-primary'));
-      if (task.reply_hint) area.append(el('p', 'detail-text', task.reply_hint));
       if (task.extraction) {
-        const details = el('details'); details.append(el('summary', '', '本次取数说明'));
-        for (const [key, value] of Object.entries(task.extraction)) {
-          details.append(el('p', 'form-help', key + '：' + (Array.isArray(value) ? value.join('、') : value)));
-        }
-        if (task.comparison) details.append(el('p', 'form-help', '与上次相比：' + task.comparison));
-        area.append(details);
+        const fields = Object.entries(task.extraction).map(([key, value]) =>
+          el('p', 'form-help', key + '：' + (Array.isArray(value) ? value.join('、') : value)));
+        if (task.comparison) fields.push(el('p', 'form-help', '与上次相比：' + task.comparison));
+        appendDetailSection(area, '本次取数说明', fields);
       }
-      if (task.download) area.append(button('下载发票样本', () => download(task.download, task.display_name + '（模拟日期）.xlsx')));
-      const notices = el('details'); notices.open = true; notices.append(el('summary', '', '微信通知状态'));
-      for (const notice of task.notices) {
-        const labels = {manager:'负责人确认',employee1_start:'员工1任务通知',employee1_review:'员工1核对文件',
-          employee1_review_old_v1:'旧版文件（已更正）',employee2_review:'员工2核对文件',manager_done:'负责人完成汇报',failure:'失败通知'};
-        const states = {submitted_unverified:'已提交微信，送达未确认',unknown:'发送结果未知',blocked:'发送受阻',pending:'等待发送',sending:'正在提交'};
-        notices.append(el('p', 'form-help', (labels[notice.kind] || notice.kind) + '：' + (states[notice.state] || notice.state)));
-      }
-      area.append(notices);
+      if (task.download) actions.push(button('下载发票样本', () => download(task.download, task.display_name + '（模拟日期）.xlsx')));
+      const labels = {manager:'负责人确认',employee1_start:'员工1任务通知',employee1_review:'员工1核对文件',
+        employee1_review_old_v1:'旧版文件（已更正）',employee2_review:'员工2核对文件',manager_done:'负责人完成汇报',failure:'失败通知'};
+      const states = {submitted_unverified:'已提交微信，送达未确认',unknown:'发送结果未知',blocked:'发送受阻',pending:'等待发送',sending:'正在提交'};
+      appendDetailSection(area, '微信通知状态', task.notices.map(notice =>
+        el('p', 'form-help', (labels[notice.kind] || notice.kind) + '：' + (states[notice.state] || notice.state))));
     } else if (task.kind === 'order') {
-      area.append(button('查看任务对话', () => navigate('chat', {task: task.id}), 'btn btn-primary'));
-      if (task.linked_id) area.append(button('打开已启动的任务', () => navigate('tasks', {task: task.linked_id})));
-      if (['scheduled','open','blocked'].includes(task.state)) {
-        const cancel = button('取消安排', () => action('/api/console/task/update', {id:task.id, revision:task.revision, action:'cancel'}, cancel)); area.append(cancel);
+      if (task.linked_id) actions.push(button('打开已启动的任务', () => navigate('tasks', {task: task.linked_id})));
+      if (!task.paused && ['scheduled','open','blocked'].includes(task.state)) {
+        const cancel = button('取消安排', () => action('/api/console/task/update', {id:task.id, revision:task.revision, action:'cancel'}, cancel));
+        extra.push(cancel);
       }
-      if (task.state === 'blocked') {
-        const retry = button('重试派发', () => action('/api/console/task/update', {id:task.id, revision:task.revision, action:'retry'}, retry)); area.append(retry);
+      if (!task.paused && task.state === 'blocked') {
+        const retry = button('重试派发', () => action('/api/console/task/update', {id:task.id, revision:task.revision, action:'retry'}, retry));
+        actions.push(retry);
       }
-      for (const person of task.staff) {
-        const row = el('div', 'staff-progress');
-        row.append(el('strong','',person.name), el('p','form-help',({pending:'未接单',acknowledged:'已接单',done:'已完成'})[person.state] + ' · ' + (({pending:'等待派发',blocked:'派发受阻',unknown:'发送结果未知',sending:'正在发送',submitted_unverified:'已提交微信，送达未确认'})[person.delivery] || person.delivery)));
-        if (person.detail) row.append(el('p','form-help',person.detail));
-        if (task.state === 'open' && person.state !== 'done') {
-          for (const [operation,label] of [['ack','代记已接单'],['done','代记已完成'], ...(person.delivery === 'blocked' ? [['retry-delivery','重试派单']] : [])]) {
-            const b = button(label, () => action('/api/console/task/update', {id:task.id, revision:task.revision, account_id:person.account_id, action:operation}, b), 'task-action-btn'); row.append(b);
-          }
-        }
-        area.append(row);
+      if (task.staff.length) area.append(staffProgress(task));
+    } else if (task.kind === 'reminder') {
+      for (const [kind, label] of [['done', '完成'], ['snooze', '10分钟后提醒'], ['cancel', '取消待办']]) {
+        if (!task.actions.includes(kind)) continue;
+        const b = button(label, () => reminderAction(task, kind, b));
+        (kind === 'cancel' ? extra : actions).push(b);
       }
-    } else if (task.kind !== 'reminder') {
-      for (const report of task.reports) if (Object.keys(report).length) area.append(reportView(report));
-      for (const notice of task.notices) {
-        const label = ({submitted_unverified:'已提交微信，送达未确认',unknown:'发送结果未知',blocked:'发送受阻',pending:'等待发送',sending:'正在提交',demo_delivered:'本地模拟消息',delivered_local:'已投递本地收件箱'})[notice.state] || notice.state;
-        area.append(el('p', 'form-help', '通知：' + label + ' · ' + notice.detail));
-      }
-      for (const asset of task.assets) area.append(button('下载 ' + asset.name, () => download(asset.url, asset.name)));
+    } else {
+      appendDetailSection(area, '处理成果', task.reports.filter(report => Object.keys(report).length).map(reportView));
+      const states = {submitted_unverified:'已提交微信，送达未确认',unknown:'发送结果未知',blocked:'派发受阻',pending:'等待发送',
+        sending:'正在提交',demo_delivered:'本地模拟消息',delivered_local:'已投递本地收件箱'};
+      appendDetailSection(area, '通知记录', task.notices.map(notice =>
+        el('p', 'form-help', [states[notice.state] || notice.state, visibleTaskNote(notice.detail)].filter(Boolean).join(' · '))));
       for (const kind of task.actions) {
         if (kind === 'close') continue;
         const label = kind === 'reject' ? '要求修改，停止本版投递' : task.kind === 'work' ? '已核对，同意投递本地收件箱' : '已核对，继续下一阶段';
-        const b = button(label, () => action('/api/console/legacy-action', {id: task.id, state: task.state, action: kind, request_id: crypto.randomUUID()}, b)); area.append(b);
+        const b = button(label, () => action('/api/console/legacy-action', {id: task.id, state: task.state, action: kind, request_id: crypto.randomUUID()}, b));
+        (kind === 'reject' ? extra : actions).push(b);
       }
-      area.append(el('p', 'form-help', '此项保留原有模拟角色、成果校验与交接规则。'));
-    } else {
-      area.append(el('p', 'detail-text', '截止时间：' + formatTime(task.due)));
-      for (const [kind, label] of [['done', '完成'], ['snooze', '10分钟后提醒'], ['cancel', '取消待办']]) {
-        if (task.actions.includes(kind)) { const b = button(label, () => reminderAction(task, kind, b)); area.append(b); }
-      }
+      for (const asset of task.assets) actions.push(button('下载 ' + asset.name, () => download(asset.url, asset.name)));
     }
+    if (task.messages) actions.splice(1, 0, button('对话记录', () => navigate('chat', taskRouteParams(task.id))));
+    renderDetailActions(footer, task, actions, extra);
+    for (const section of area.querySelectorAll('.task-detail-section')) {
+      section.open = expanded.includes(section.firstElementChild.textContent);
+    }
+    area.scrollTop = scrollTop;
   }
-  if (!$('workModal').open) $('workModal').showModal();
+  if (!modal.open) {
+    $('workFeedback').hidden = true;
+    for (const section of modal.querySelectorAll('.task-detail-section, .task-detail-more')) section.open = false;
+    area.scrollTop = 0;
+    modal.showModal();
+  }
 }
+
 function message(value) {
   const block = el('div', 'conversation-message ' + value.role);
   block.append(el('p', 'form-help', [(value.role === 'user' ? '人员回复' : '知事'), value.status, value.estimated ? '历史记录，按阶段还原顺序' : formatTime(value.at || value.created_at)].filter(Boolean).join(' · ')),
     el('p', 'message-text', value.text));
-  if (value.detail) block.append(el('p', 'form-help', value.detail));
+  const detail = visibleTaskNote(value.detail);
+  if (detail) block.append(el('p', 'form-help', detail));
   return block;
 }
 function reportView(report) {
@@ -335,6 +464,7 @@ function reportView(report) {
   return box;
 }
 function saveDraft() {
+  if (!chatTarget) return;
   drafts.set(chatTarget, {text: $('chatInput').value, revision: chatRevision});
   saveDraftsToStorage(); // 自动保存到localStorage
 }
@@ -349,23 +479,21 @@ function chooseConversation(target) {
   renderChat();
 }
 function renderChat() {
-  if (!state) return;
-  const select = $('chatTarget'), options = [['assistant', '日常待办助理'], ...state.tasks.filter(t => t.messages).map(t => [t.id, (t.display_name || t.title) + ' · ' + t.code + ' · ' + t.state_label])];
-  if (JSON.stringify(options) !== select.dataset.options) {
-    select.replaceChildren(...options.map(([value, label]) => { const option = el('option', '', label); option.value = value; return option; }));
-    select.dataset.options = JSON.stringify(options);
-  }
-  select.value = chatTarget;
+  if (!state || route.page !== 'chat') return;
   const task = selectedTask(chatTarget);
-  if (!$('chatInput').value) chatRevision = task?.revision ?? null;
-  const stale = task && chatRevision !== task.revision;
-  const canReply = chatTarget === 'assistant' || Boolean(task?.actions.includes('reply'));
-  $('chatContextHint').textContent = stale ? '任务已进入新阶段。请先清空旧草稿、查看最新通知，再回复。' : task?.reply_hint || (task ? '此处查看对话记录；员工请从绑定微信回复，也可在任务详情记录处理情况。' : chatTarget === 'assistant' ? '管理普通待办；协作记录请在上方选择具体任务。' : '任务不可用。');
+  if (!task?.messages) {
+    location.replace(hashFor('tasks'));
+    return;
+  }
+  $('chatHeading').textContent = task.display_name || task.title;
+  const revision = task.revision ?? null;
+  if (!$('chatInput').value) chatRevision = revision;
+  const stale = chatRevision !== revision;
+  const canReply = task.actions.includes('reply');
+  $('chatContextHint').textContent = task.paused ? '任务已中止，请在任务详情继续后再回复。' : stale ? '任务已进入新阶段。请先清空旧草稿、查看最新通知，再回复。' : task.reply_hint || '此处查看对话记录；员工请从绑定微信回复，也可在任务详情记录处理情况。';
   $('chatInput').disabled = !canReply;
   $('sendBtn').disabled = !canReply || stale || sending;
-  $('chatModeBadge').textContent = task ? 'AI 任务协作' : state.settings.reminder.mode === 'model' ? '待办 AI 模式' : '待办规则模式';
-  document.querySelector('.quick-phrases').hidden = chatTarget !== 'assistant';
-  const messages = task ? task.messages || [] : chatTarget === 'assistant' ? state.messages : [];
+  const messages = task.messages;
   const signature = JSON.stringify(messages);
   if (chatSnapshot !== signature) {
     chatSnapshot = signature;
@@ -388,7 +516,7 @@ async function sendMessage(text) {
     }
     drafts.delete(target);
     saveDraftsToStorage(); // 同步删除localStorage中的草稿
-    if (target !== 'assistant') toast(result.reply);
+    toast(result.reply);
     await refresh(true); return true;
   } catch (error) { toast(error.message); return false; }
   finally { sending = false; renderChat(); }
@@ -399,38 +527,29 @@ function configData() { return {base_url: $('workflowBase').value.trim(), model:
   disable_thinking: $('workflowBrief').checked, json_mode: $('workflowJson').checked}; }
 async function modelAction(kind) {
   if (configBusy) return;
-  if (kind !== 'save' && configDirty) { $('workflowFeedback').textContent = '请先保存当前配置，再测试或清除密钥。'; return; }
+  if (kind !== 'save' && configDirty) { toast('请先保存当前配置，再测试或清除密钥。'); return; }
   configBusy = true;
-  for (const field of $('workflowModelForm').querySelectorAll('input,button')) field.disabled = true;
-  $('workflowFeedback').textContent = kind === 'test' ? '正在测试已保存的接口，请稍候…' : '正在保存…';
+  const controls = $('workflowModelForm').querySelectorAll('input,select,button');
+  for (const field of controls) field.disabled = true;
   try {
     const result = await api(kind === 'test' ? '/api/ai-dispatch/model/test' : '/api/ai-dispatch/model',
       kind === 'test' ? {} : {...configData(), ...(kind === 'clear' ? {api_key: '', clear_key: true} : {})});
     if (kind !== 'test') { $('workflowKey').value = ''; configDirty = false; }
-    $('workflowFeedback').textContent = kind === 'test' ? result.detail : kind === 'clear' ? '已清除保存的密钥。' : '已保存并应用，可测试连接。';
+    toast(kind === 'test' ? result.detail : kind === 'clear' ? '已清除保存的密钥。' : '已保存并应用，可测试连接。');
     await refresh(true);
-  } catch (error) { $('workflowFeedback').textContent = error.message; }
-  finally { configBusy = false; for (const field of $('workflowModelForm').querySelectorAll('input,button')) field.disabled = false; }
+  } catch (error) { toast(error.message); }
+  finally { configBusy = false; for (const field of controls) field.disabled = false; }
 }
 function renderSettings() {
   const model = state.settings.workflow_model, settings = state.settings.reminder;
-  $('workflowModelStatus').textContent = model.error ? '配置需要检查' : model.test ? model.test.ok ? '连接测试通过' : '连接测试失败' : model.ready ? '已配置 · 待测试' : '待配置';
-  $('workflowKeyHint').textContent = model.has_key ? '已保存密钥；留空继续使用，更换接口地址需重新填写。' : '尚未保存密钥。';
   if (!configDirty && !configBusy) {
     $('workflowBase').value = model.base_url || ''; $('workflowModel').value = model.model || 'qwen3.8-max';
     $('workflowBrief').checked = !!model.disable_thinking; $('workflowJson').checked = !!model.json_mode;
   }
-  if (!configDirty && !configBusy && (model.error || model.test?.detail)) $('workflowFeedback').textContent = model.error || model.test.detail;
-  $('modelStatusBadge').textContent = settings.model_ready ? '待办接口已配置' : '使用规则即可';
   if (!reminderDirty) {
     $('modeSelect').value = settings.mode;
     $('modelSelect').replaceChildren(...settings.aliases.map(alias => { const option = el('option', '', alias); option.value = alias; return option; }));
     $('modelSelect').value = settings.model;
-  }
-  const tbody = $('logsTable'); tbody.replaceChildren();
-  for (const log of state.outbox) {
-    const tr = el('tr'); tr.append(el('td', '', log.text), el('td', '', formatTime(log.created_at)),
-      el('td', '', ({submitted_unverified: '已提交微信，送达未确认', demo_delivered: '演示已生成', unknown: '发送结果未知', pending: '等待发送', blocked: '发送受阻', sending: '正在提交', cancelled: '已取消'})[log.state] || log.state)); tbody.append(tr);
   }
 }
 async function refresh(force = false) {
@@ -439,10 +558,8 @@ async function refresh(force = false) {
   try {
     state = await api('/api/console');
     $('serviceStatus').textContent = '服务已连接'; $('serviceIndicator').className = 'status-dot active'; $('connectionError').hidden = true;
-    $('currentTime').textContent = formatTime(state.now) + ' 北京时间';
     renderDashboard(); renderTasks(); renderChat(); renderSettings(); renderAdmin(state);
-    if ($('workModal').open && route.task) showDetail(route.task);
-    if (route.page === 'tasks' && route.task && !$('workModal').open) showDetail(route.task);
+    if (route.page === 'dashboard' && route.task) showDetail(route.task);
   } catch (error) {
     $('serviceStatus').textContent = '连接异常'; $('serviceIndicator').className = 'status-dot error';
     $('connectionError').textContent = error.message + ' 数据可能尚未更新，将自动重连。'; $('connectionError').hidden = false;
@@ -488,10 +605,19 @@ async function openTaskModal(template = 'reminder') {
 document.querySelector('.skip-link').addEventListener('click', event => {
   event.preventDefault(); $('mainContent').focus();
 });
-for (const id of ['quickAddTask', 'addTaskBtn']) $(id).addEventListener('click', openTaskModal);
+$('quickAddTask').addEventListener('click', openTaskModal);
 $('closeModal').addEventListener('click', () => $('taskModal').close());
-$('closeWorkModal').addEventListener('click', () => navigate('tasks', {kind: route.kind === 'all' ? null : route.kind}));
-$('workModal').addEventListener('cancel', () => navigate('tasks', {kind: route.kind === 'all' ? null : route.kind}));
+$('closeWorkModal').addEventListener('click', () => navigate('tasks', taskRouteParams()));
+$('workModal').addEventListener('cancel', event => {
+  const more = $('workActions').querySelector('.task-detail-more[open]');
+  if (more) {
+    event.preventDefault();
+    more.open = false;
+    more.querySelector('summary').focus();
+    return;
+  }
+  navigate('tasks', taskRouteParams());
+});
 $('taskForm').addEventListener('submit', async event => {
   event.preventDefault(); const b = $('taskForm').querySelector('button[type=submit]');
   const template = $('taskTemplate').value, data = {title: $('taskTitle').value.trim(), due: $('taskDue').value + ':00+08:00', request_id: crypto.randomUUID()};
@@ -544,7 +670,6 @@ for (const tab of document.querySelectorAll('.filter-btn')) tab.addEventListener
   for (const other of document.querySelectorAll('.filter-btn')) other.classList.toggle('active', other === tab);
   renderTasks();
 });
-$('chatTarget').addEventListener('change', () => navigate('chat', {task: $('chatTarget').value === 'assistant' ? null : $('chatTarget').value}));
 // 改进：输入时自动保存草稿到内存
 $('chatInput').addEventListener('input', () => {
   saveDraft();
@@ -558,11 +683,6 @@ $('chatInput').addEventListener('keydown', (event) => {
   }
 });
 $('chatForm').addEventListener('submit', event => { event.preventDefault(); if (!$('sendBtn').disabled) sendMessage($('chatInput').value); });
-for (const b of document.querySelectorAll('[data-say],[data-draft]')) b.addEventListener('click', () => {
-  navigate('chat'); chooseConversation('assistant');
-  if (b.dataset.draft) { $('chatInput').value = b.dataset.draft; $('chatInput').focus(); } else sendMessage(b.dataset.say);
-});
-$('testReminderBtn').addEventListener('click', () => action('/api/console/reminder', {action: 'create', title: '检查试点效果', due: new Date(Date.now() + 10000).toISOString(), request_id: crypto.randomUUID()}, $('testReminderBtn')));
 
 // 新增：配置模板预设
 const configPresets = {
@@ -577,7 +697,6 @@ $('workflowPreset').addEventListener('change', () => {
     $('workflowBase').value = preset.base;
     $('workflowModel').value = preset.model;
     configDirty = true;
-    $('workflowFeedback').textContent = '已应用模板，请填写API Key并保存。';
   }
 });
 
@@ -594,7 +713,7 @@ $('workflowKeyToggle').addEventListener('click', () => {
   }
 });
 
-for (const id of configIds) $(id).addEventListener('input', () => { configDirty = true; $('workflowFeedback').textContent = '配置尚未保存。'; });
+for (const id of configIds) $(id).addEventListener('input', () => { configDirty = true; });
 $('workflowModelForm').addEventListener('submit', event => { event.preventDefault(); modelAction('save'); });
 $('workflowTest').addEventListener('click', () => modelAction('test'));
 $('workflowClear').addEventListener('click', () => modelAction('clear'));
@@ -604,24 +723,13 @@ $('settingsForm').addEventListener('submit', async event => {
   const result = await action('/api/settings', {mode: $('modeSelect').value, model: $('modelSelect').value}, b);
   if (result) { reminderDirty = false; renderSettings(); }
 });
-$('message-preview').addEventListener('toggle', async () => {
-  if (!$('message-preview').open || previewLoaded) return;
-  try {
-    const preview = await api('/api/ai-dispatch/preview');
-    $('message-preview-body').replaceChildren(...preview.messages.map(m => message({role: 'assistant', text: m.text, status: m.label})));
-    previewLoaded = true;
-  } catch (error) { $('message-preview-body').textContent = error.message; }
-});
 window.addEventListener('hashchange', applyRoute);
 
 // 页面初始化：加载草稿
 loadDraftsFromStorage();
-const initialDraft = drafts.get(chatTarget);
-$('chatInput').value = initialDraft?.text || '';
-chatRevision = initialDraft?.revision ?? null;
 
 initAccounts({toast});
-initAdmin({toast});
+initAdmin();
 applyRoute(); refresh();
 
 // 优化：使用页面可见性API，避免后台标签页无效轮询

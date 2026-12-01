@@ -1,5 +1,6 @@
 """Create and update tasks; preserve deadlines and ownership checks."""
 from datetime import timedelta
+from zhishi.tasks.pause import require_running
 from zhishi.config import OWNER
 from zhishi.core.clock import deadline, now, stamp
 
@@ -26,6 +27,7 @@ class TaskService:
         task = db.execute("SELECT * FROM tasks WHERE id=? AND owner=?", (ident, OWNER)).fetchone()
         if not task:
             raise ValueError("找不到这条事项，请先发送“我的待办”。")
+        require_running(db, f"reminder:{ident}")
         if task["status"] != "open":
             raise ValueError("这条事项已经完成或取消。")
         db.execute("UPDATE outbox SET state='cancelled' WHERE task_id=? AND state='pending'", (ident,))

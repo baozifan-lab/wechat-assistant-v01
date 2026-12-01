@@ -12,6 +12,7 @@ import shutil
 import zipfile
 from contextlib import ExitStack
 
+from zhishi.tasks.pause import require_running
 from zhishi.core.clock import stamp
 from zhishi.workflows.ai_dispatch.messages import stage_message
 
@@ -101,6 +102,7 @@ class Corrections:
                     if saved['task_id'] != ident or saved['sha256'] != checksum or saved['slot'] != slot or saved['reason'] != reason.strip() or saved['name'] != name:
                         raise ValueError('请求编号已用于其他文件。')
                     return {'reply': '本次文件更正已保存。'}
+                require_running(db, ident)
                 code = ident.split(':',1)[1]
                 folder = self.output / code / secrets.token_hex(12)
                 folder.mkdir(parents=True)

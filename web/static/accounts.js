@@ -58,7 +58,8 @@ function render() {
       person.append(avatar, personInfo);
       const wechat = el('div', 'account-wechat');
       wechat.append(el('div', '', account.wechat_note || '未填写微信备注'));
-      wechat.append(el('p', 'account-subtext account-fingerprint', account.deleted_at ? '恢复后需重新扫码连接' : account.fingerprint ? '授权指纹 ' + account.fingerprint : '等待员工扫码授权'));
+      if (account.deleted_at) wechat.append(el('p', 'account-subtext', '恢复后需重新扫码连接'));
+      else if (!account.fingerprint) wechat.append(el('p', 'account-subtext', '等待员工扫码授权'));
       const status = el('div', 'account-connection');
       const badge = el('span', 'account-status ' + category);
       const dot = el('span', 'status-dot'); dot.setAttribute('aria-hidden', 'true');
@@ -76,15 +77,12 @@ function render() {
         connect.disabled = !snapshot.can_connect || membershipBusy.has(account.id);
         connect.setAttribute('aria-label', (account.connection.bound ? '管理' : '连接') + account.name + '的微信');
         const edit = button('编辑', () => openEdit(account)); edit.setAttribute('aria-label', '编辑' + account.name);
-        const remove = button('删除', () => confirmRemoval(account), 'task-action-btn account-delete');
-        remove.setAttribute('aria-label', '删除员工' + account.name);
-        edit.disabled = remove.disabled = membershipBusy.has(account.id);
-        actions.append(connect, edit, remove);
+        edit.disabled = membershipBusy.has(account.id);
+        actions.append(connect, edit);
       }
       row.append(person, wechat, status, actions); list.append(row);
     }
     if (!rows.length) list.append(el('p', 'empty-state', deletedMode ? '没有已删除的员工' : accounts.length ? '没有符合条件的员工，试试其他姓名或状态' : '还没有员工，点击“添加员工”建立第一个账户'));
-    $('accountResultCount').textContent = `显示 ${rows.length} / ${accounts.length} 个账户`;
   }
   if (connecting && $('accountConnectModal').open) {
     if (snapshot.accounts.some(a => a.id === connecting)) renderConnection();
@@ -103,7 +101,10 @@ async function changeMembership(account, restore = false) {
   membershipBusy.add(account.id); renderSignature = ''; render();
   try {
     await api('/api/accounts/' + (restore ? 'restore' : 'delete'), {id: account.id, revision: account.revision});
-    if (!restore) { $('deleteAccountModal').close(); deleting = null; }
+    if (!restore) {
+      $('deleteAccountModal').close(); deleting = null;
+      if (editing?.id === account.id) $('accountModal').close();
+    }
     notify(restore ? '员工已恢复，请重新扫码连接微信' : '员工已删除，可在“已删除”中恢复');
     await refresh();
   } catch (error) {
@@ -125,6 +126,7 @@ async function refresh() {
 function openEdit(account = null) {
   editing = account;
   $('accountModalTitle').textContent = account ? '编辑员工' : '添加员工';
+  $('deleteAccountEdit').hidden = !account;
   $('accountName').value = account?.name || '';
   $('accountWechatNote').value = account?.wechat_note || '';
   $('accountNote').value = account?.note || '';
@@ -211,12 +213,22 @@ export function initAccounts({toast}) {
   notify = toast;
   document.addEventListener('zhishi:page', event => { active = event.detail === 'accounts'; if (active) refresh(); });
   $('addAccount').addEventListener('click', () => openEdit());
-  for (const id of ['closeDeleteAccount', 'cancelDeleteAccount']) $(id).addEventListener('click', () => { deleting = null; $('deleteAccountModal').close(); });
-  $('deleteAccountModal').addEventListener('cancel', () => { deleting = null; });
+  $('deleteAccountEdit').addEventListener('click', () => {
+    if (editing && !$('saveAccount').disabled && !membershipBusy.has(editing.id)) confirmRemoval(editing);
+  });
+  const dismissDelete = event => {
+    event.preventDefault();
+    if ($('confirmDeleteAccount').disabled) return;
+    deleting = null;
+    $('deleteAccountModal').close();
+  };
+  for (const id of ['closeDeleteAccount', 'cancelDeleteAccount']) $(id).addEventListener('click', dismissDelete);
+  $('deleteAccountModal').addEventListener('cancel', dismissDelete);
   $('confirmDeleteAccount').addEventListener('click', async () => {
     if (!deleting || $('confirmDeleteAccount').disabled) return;
-    $('confirmDeleteAccount').disabled = true;
-    try { await changeMembership(deleting); } finally { $('confirmDeleteAccount').disabled = false; }
+    const buttons = $('deleteAccountModal').querySelectorAll('button');
+    for (const button of buttons) button.disabled = true;
+    try { await changeMembership(deleting); } finally { for (const button of buttons) button.disabled = false; }
   });
   for (const id of ['closeAccountModal', 'cancelAccountEdit']) $(id).addEventListener('click', () => $('accountModal').close());
   for (const id of ['closeAccountConnect', 'doneAccountConnect']) $(id).addEventListener('click', closeConnection);
@@ -237,13 +249,13 @@ export function initAccounts({toast}) {
   $('accountForm').addEventListener('submit', async event => {
     event.preventDefault();
     if ($('saveAccount').disabled) return;
-    $('saveAccount').disabled = true; $('accountFormFeedback').textContent = '';
+    $('saveAccount').disabled = true; $('deleteAccountEdit').disabled = true; $('accountFormFeedback').textContent = '';
     try {
       await api('/api/accounts/save', {name: $('accountName').value.trim(), wechat_note: $('accountWechatNote').value.trim(),
         note: $('accountNote').value.trim(), ...(editing ? {id: editing.id, revision: editing.revision} : {}), request_id: crypto.randomUUID()});
       $('accountModal').close(); notify(editing ? '员工资料已保存' : '员工已添加，可以连接微信'); await refresh();
     } catch (error) { $('accountFormFeedback').textContent = error.message; }
-    finally { $('saveAccount').disabled = false; }
+    finally { $('saveAccount').disabled = false; $('deleteAccountEdit').disabled = false; }
   });
   setInterval(() => { if (active && !document.hidden) refresh(); }, 3000);
   document.addEventListener('visibilitychange', () => { if (active && !document.hidden) refresh(); });

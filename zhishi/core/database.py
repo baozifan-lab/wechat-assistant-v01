@@ -27,6 +27,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS requests (
                   id TEXT PRIMARY KEY, response TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS task_pauses (task_id TEXT PRIMARY KEY);
             """)
             db.execute("INSERT OR IGNORE INTO settings VALUES ('model','reminder-fast')")
             db.execute("INSERT OR IGNORE INTO settings VALUES ('mode','rules')")

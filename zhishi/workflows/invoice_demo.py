@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import openpyxl
+from zhishi.tasks.pause import require_running, running
 from zhishi.core.clock import now, stamp
 
 SAMPLE_LIMIT = 140
@@ -214,6 +215,7 @@ class InvoiceDemo:
             row = db.execute('SELECT * FROM invoice_demo_runs WHERE code=?', (code,)).fetchone()
             if not row or row['state'] != before:
                 return '任务不在对应阶段，请发送“开发票进度”。'
+            require_running(db, 'invoice:' + code)
             data = json.loads(row['detail'])
             if data.get('correction_reason') and action != '负责人确认' and (not versioned or int(versioned[2]) != data.get('review_revision',1)):
                 verb = {'员工1确认':'新文件核对无误','员工2收到':'收到','员工2核对完成':'核对完成'}[action]
@@ -252,6 +254,7 @@ class InvoiceDemo:
             with self.store.connect() as db:
                 db.execute('BEGIN IMMEDIATE')
                 row = db.execute('SELECT state FROM invoice_demo_runs WHERE code=?', (code,)).fetchone()
+                require_running(db, 'invoice:' + code)
                 if not row:
                     raise ValueError('找不到任务。')
                 if row['state'] == 'cancelled':
@@ -271,7 +274,7 @@ class InvoiceDemo:
             return
         try:
             with self.store.connect() as db:
-                row = db.execute("SELECT r.* FROM invoice_demo_runs r JOIN invoice_demo_notices n ON r.code=n.code WHERE r.state='export_pending' AND n.kind='employee1_start' AND n.state='submitted_unverified' ORDER BY r.rowid LIMIT 1").fetchone()
+                row = db.execute(f"SELECT r.* FROM invoice_demo_runs r JOIN invoice_demo_notices n ON r.code=n.code WHERE r.state='export_pending' AND n.kind='employee1_start' AND n.state='submitted_unverified' AND {running('invoice', 'r.code')} ORDER BY r.rowid LIMIT 1").fetchone()
             if row:
                 data = json.loads(row['detail'])
                 try:
@@ -303,7 +306,7 @@ class InvoiceDemo:
     def notify(self):
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute("SELECT n.id,n.code,n.kind,r.detail FROM invoice_demo_notices n JOIN invoice_demo_runs r ON r.code=n.code WHERE n.state='pending' ORDER BY n.id LIMIT 1").fetchone()
+            row = db.execute(f"SELECT n.id,n.code,n.kind,r.detail FROM invoice_demo_notices n JOIN invoice_demo_runs r ON r.code=n.code WHERE n.state='pending' AND {running('invoice', 'n.code')} ORDER BY n.id LIMIT 1").fetchone()
             if not row:
                 return
             db.execute("UPDATE invoice_demo_notices SET state='sending' WHERE id=?", (row['id'],))
